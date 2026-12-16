@@ -7,13 +7,14 @@ import {
   Layers,
   Link2,
   Loader2,
+  Play,
   RefreshCw,
   Scissors,
   Sliders,
   Upload,
 } from 'lucide-react';
 import { formatTime } from '../audio/audioEngine';
-import { detectLinkPlatform } from '../audio/linkImport';
+import { detectLinkPlatform, wakeUpAudioBackend } from '../audio/linkImport';
 import { BRAND_CONFIG } from '../config/brand';
 import { DEMO_MODE } from '../config/linkImport';
 import type { ToolSection } from '../types/audio';
@@ -35,6 +36,8 @@ interface HomeSectionProps {
   onClearLinkError: () => void;
   onNavigateTool: (tool: ToolSection) => void;
   onSeek: (time: number) => void;
+  onOpenMediaPlayer: () => void;
+  onOpenGroupHub: () => void;
 }
 
 export function HomeSection({
@@ -53,6 +56,8 @@ export function HomeSection({
   onClearLinkError,
   onNavigateTool,
   onSeek,
+  onOpenMediaPlayer,
+  onOpenGroupHub,
 }: HomeSectionProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const linkInputRef = useRef<HTMLInputElement>(null);
@@ -118,6 +123,8 @@ export function HomeSection({
             inputMode="url"
             value={linkUrl}
             disabled={isImportingLink}
+            onPointerDown={() => wakeUpAudioBackend('input')}
+            onFocus={() => wakeUpAudioBackend('input')}
             onChange={(e) => {
               setLinkUrl(e.target.value);
               if (linkError) onClearLinkError();
@@ -244,24 +251,48 @@ export function HomeSection({
             </p>
 
             <div className="mt-8 flex flex-col items-center gap-4">
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={triggerPicker}
-                className="inline-flex min-h-[52px] items-center justify-center gap-3 rounded-2xl border border-[#E5C158]/70 bg-gradient-to-b from-[#E5C158] to-[#C59B27] px-8 py-3.5 text-base font-semibold text-[#09090C] shadow-[0_10px_32px_rgba(212,175,55,0.28)] hover:brightness-105 active:scale-[0.98] transition-all disabled:opacity-60 disabled:cursor-wait cursor-pointer"
-              >
-                {isDecoding ? (
-                  <>
-                    <Loader2 className="h-5 w-5 animate-spin" />
-                    <span>Loading waveform...</span>
-                  </>
-                ) : (
-                  <>
-                    <Upload className="h-5 w-5" />
-                    <span>Add Audio File</span>
-                  </>
-                )}
-              </button>
+              <div className="inline-flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={triggerPicker}
+                  className="inline-flex min-h-[52px] items-center justify-center gap-3 rounded-2xl border border-[#E5C158]/70 bg-gradient-to-b from-[#E5C158] to-[#C59B27] px-8 py-3.5 text-base font-semibold text-[#09090C] shadow-[0_10px_32px_rgba(212,175,55,0.28)] hover:brightness-105 active:scale-[0.98] transition-all disabled:opacity-60 disabled:cursor-wait cursor-pointer"
+                >
+                  {isDecoding ? (
+                    <>
+                      <Loader2 className="h-5 w-5 animate-spin" />
+                      <span>Loading waveform...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Upload className="h-5 w-5" />
+                      <span>Add Audio File</span>
+                    </>
+                  )}
+                </button>
+
+                <div className="inline-flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onOpenMediaPlayer}
+                    title="Open Event Media Player"
+                    aria-label="Open Event Media Player"
+                    className="relative inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#D4AF37]/40 bg-[#121216]/90 text-[#E5C158] hover:border-[#E5C158] hover:bg-[#D4AF37]/15 active:scale-95 transition-all cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                  >
+                    <Play className="h-3.5 w-3.5 translate-x-[0.5px]" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onOpenGroupHub}
+                    title="Open Group Remote"
+                    aria-label="Open Group Remote"
+                    className="relative inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#D4AF37]/40 bg-[#121216]/90 text-[#E5C158] hover:border-[#E5C158] hover:bg-[#D4AF37]/15 active:scale-95 transition-all cursor-pointer before:content-[''] before:absolute before:-inset-1.5"
+                  >
+                    <Link2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
 
               <p className="text-xs text-[#9E988E]">
                 Drag and drop an audio file here, or click above · Maximum file size: 50 MB
