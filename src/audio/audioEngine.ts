@@ -68,9 +68,9 @@ export async function decodeAudioFile(file: File): Promise<AudioBuffer> {
     throw new Error('File exceeds the 50 MB maximum size limit. Please choose a smaller audio file.');
   }
 
-  const validExtensions = /\.(mp3|wav|ogg|m4a|aac|flac|webm|opus)$/i;
+  const validExtensions = /\.(mp3|wav|ogg|m4a|mp4|aac|flac|webm|opus)$/i;
   if (file.type && !file.type.startsWith('audio/') && !validExtensions.test(file.name)) {
-    throw new Error('Unsupported file format. Please upload an audio file (MP3, WAV, M4A, OGG, AAC, FLAC).');
+    throw new Error('Unsupported file format. Please upload an audio file (MP3, WAV, M4A, MP4, WebM, OGG, AAC, FLAC).');
   }
 
   const arrayBuffer = await file.arrayBuffer();

@@ -2,6 +2,53 @@ import { API_ENDPOINT, DEMO_MODE, LINK_IMPORT_TIMEOUT_MS } from '../config/linkI
 import { BRAND_CONFIG } from '../config/brand';
 import { createAudioBuffer, decodeAudioFile, exportToWav } from './audioEngine';
 
+const DEFAULT_WAKE_URL = 'https://studio-audio-backend.onrender.com/';
+const INPUT_WAKE_COOLDOWN_MS = 15000;
+
+let hasSentStartupWake = false;
+let lastInputWakeAt = 0;
+
+function getBackendRootUrl(): string {
+  const endpoint: string = API_ENDPOINT;
+  try {
+    if (endpoint && endpoint !== 'YOUR_BACKEND_URL_HERE') {
+      return `${new URL(endpoint).origin}/`;
+    }
+  } catch {
+    // Fallback to configured Render service root
+  }
+  return DEFAULT_WAKE_URL;
+}
+
+/**
+ * Silently wakes the Render audio backend so it is ready before the user submits a link.
+ * Never throws or blocks UI interactions.
+ */
+export function wakeUpAudioBackend(source: 'startup' | 'input' = 'input'): void {
+  if (DEMO_MODE) return;
+
+  if (source === 'startup') {
+    if (hasSentStartupWake) return;
+    hasSentStartupWake = true;
+  } else {
+    const now = Date.now();
+    if (now - lastInputWakeAt < INPUT_WAKE_COOLDOWN_MS) return;
+    lastInputWakeAt = now;
+  }
+
+  try {
+    void fetch(getBackendRootUrl(), {
+      method: 'GET',
+      mode: 'no-cors',
+      cache: 'no-store',
+    }).catch(() => {
+      // Silent wake-up ping
+    });
+  } catch {
+    // Silent wake-up ping
+  }
+}
+
 export type DetectedPlatform =
   | 'youtube'
   | 'youtube_shorts'
@@ -182,10 +229,92 @@ function createDemoSampleFile(platformLabel: string): File {
 }
 
 export interface LinkImportResult {
+  file: File;
   buffer: AudioBuffer;
   fileName: string;
   platformLabel: string;
   isDemo: boolean;
+}
+
+function parseFileNameFromDisposition(disposition: string | null): string | null {
+  if (!disposition) return null;
+  const utf8Match = disposition.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      const decoded = decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, ''));
+      const clean = decoded.split(/[/\\]/).pop()?.trim();
+      if (clean) return clean;
+    } catch {
+      // Ignore malformed URI sequence
+    }
+  }
+  const quotedMatch = disposition.match(/filename\s*=\s*"([^"\r\n]+)"/i);
+  if (quotedMatch?.[1]) {
+    const clean = quotedMatch[1].split(/[/\\]/).pop()?.trim();
+    if (clean) return clean;
+  }
+  const plainMatch = disposition.match(/filename\s*=\s*([^;\r\n]+)/i);
+  if (plainMatch?.[1]) {
+    const clean = plainMatch[1].trim().replace(/^["']|["']$/g, '').split(/[/\\]/).pop()?.trim();
+    if (clean) return clean;
+  }
+  return null;
+}
+
+const MIME_TO_AUDIO_FORMAT: Array<{ match: RegExp; ext: string; mime: string }> = [
+  { match: /^audio\/mp4\b/i, ext: 'm4a', mime: 'audio/mp4' },
+  { match: /^audio\/(?:x-)?m4a\b/i, ext: 'm4a', mime: 'audio/m4a' },
+  { match: /^audio\/(?:mpeg|mp3)\b/i, ext: 'mp3', mime: 'audio/mpeg' },
+  { match: /^audio\/webm\b/i, ext: 'webm', mime: 'audio/webm' },
+  { match: /^audio\/ogg\b/i, ext: 'ogg', mime: 'audio/ogg' },
+  { match: /^audio\/(?:x-)?wav(?:e)?\b/i, ext: 'wav', mime: 'audio/wav' },
+  { match: /^audio\/aac\b/i, ext: 'aac', mime: 'audio/aac' },
+  { match: /^audio\/opus\b/i, ext: 'opus', mime: 'audio/opus' },
+  { match: /^audio\/flac\b/i, ext: 'flac', mime: 'audio/flac' },
+];
+
+const EXT_TO_MIME: Record<string, string> = {
+  mp4: 'audio/mp4',
+  m4a: 'audio/m4a',
+  mp3: 'audio/mpeg',
+  webm: 'audio/webm',
+  ogg: 'audio/ogg',
+  wav: 'audio/wav',
+  aac: 'audio/aac',
+  opus: 'audio/opus',
+  flac: 'audio/flac',
+};
+
+function buildNativeAudioFile(
+  blob: Blob,
+  headerContentType: string,
+  contentDisposition: string | null,
+  platform: DetectedPlatform
+): File {
+  const rawMime = (blob.type || headerContentType || '').split(';')[0].trim().toLowerCase();
+  const headerName = parseFileNameFromDisposition(contentDisposition);
+  const headerExtMatch = headerName?.match(/\.([a-z0-9]+)$/i);
+  const headerExt = headerExtMatch ? headerExtMatch[1].toLowerCase() : '';
+
+  const matchedMime = MIME_TO_AUDIO_FORMAT.find((entry) => entry.match.test(rawMime));
+
+  let resolvedExt = matchedMime?.ext || (headerExt && EXT_TO_MIME[headerExt] ? headerExt : 'm4a');
+  if (matchedMime && headerExt && EXT_TO_MIME[headerExt]) {
+    resolvedExt = headerExt;
+  }
+
+  const resolvedMime =
+    matchedMime?.mime ||
+    (rawMime.startsWith('audio/') ? rawMime : '') ||
+    EXT_TO_MIME[resolvedExt] ||
+    'audio/mpeg';
+
+  const resolvedName =
+    headerName && /\.[a-z0-9]+$/i.test(headerName)
+      ? headerName
+      : `${headerName || `imported-${platform}`}.${resolvedExt}`;
+
+  return new File([blob], resolvedName, { type: resolvedMime });
 }
 
 export async function importAudioFromLink(
@@ -209,6 +338,7 @@ export async function importAudioFromLink(
     const demoFile = createDemoSampleFile(detection.platformLabel);
     const decoded = await decodeAudioFile(demoFile);
     return {
+      file: demoFile,
       buffer: decoded,
       fileName: demoFile.name,
       platformLabel: detection.platformLabel,
@@ -217,7 +347,8 @@ export async function importAudioFromLink(
   }
 
   // Real Backend Integration
-  if (!API_ENDPOINT || API_ENDPOINT === 'YOUR_BACKEND_URL_HERE') {
+  const endpoint: string = API_ENDPOINT;
+  if (!endpoint || endpoint === 'YOUR_BACKEND_URL_HERE') {
     throw new Error(
       'Backend extraction endpoint is not configured. Set API_ENDPOINT in src/config/linkImport.ts or enable DEMO_MODE.'
     );
@@ -238,11 +369,11 @@ export async function importAudioFromLink(
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Accept: 'audio/mp4, audio/m4a, audio/mpeg, audio/webm, audio/ogg, audio/wav, audio/*;q=0.9, application/json;q=0.8',
         },
         body: JSON.stringify({
           url: detection.normalizedUrl,
           platform: detection.platform,
-          format: 'mp3',
         }),
         signal: timeoutController.signal,
       });
@@ -312,22 +443,19 @@ export async function importAudioFromLink(
       throw new Error('Extracted audio exceeds the 50 MB maximum file size limit.');
     }
 
-    onStatus?.('Loading waveform...');
-    const ext = contentType.includes('wav')
-      ? 'wav'
-      : contentType.includes('ogg')
-        ? 'ogg'
-        : contentType.includes('mp4') || contentType.includes('aac')
-          ? 'm4a'
-          : 'mp3';
-    const file = new File([blob], `imported-${detection.platform}.${ext}`, {
-      type: blob.type || `audio/${ext}`,
-    });
-    const decoded = await decodeAudioFile(file);
+    onStatus?.('Loading native audio into workspace...');
+    const nativeFile = buildNativeAudioFile(
+      blob,
+      contentType,
+      response.headers.get('content-disposition'),
+      detection.platform
+    );
+    const decoded = await decodeAudioFile(nativeFile);
 
     return {
+      file: nativeFile,
       buffer: decoded,
-      fileName: file.name,
+      fileName: nativeFile.name,
       platformLabel: detection.platformLabel,
       isDemo: false,
     };
