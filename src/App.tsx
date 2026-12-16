@@ -4,18 +4,21 @@ import {
   decodeAudioFile,
   getAudioContext,
 } from './audio/audioEngine';
-import { importAudioFromLink } from './audio/linkImport';
+import { useEventMediaPlayer } from './audio/useEventMediaPlayer';
+import { importAudioFromLink, wakeUpAudioBackend } from './audio/linkImport';
 import { ContactSection } from './components/ContactSection';
 import { CutterSection } from './components/CutterSection';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { EventMediaPlayer } from './components/EventMediaPlayer';
 import { ExportModal } from './components/ExportModal';
 import { GlobalWorkspaceHeader } from './components/GlobalWorkspaceHeader';
+import { GroupRemoteHub } from './components/GroupRemoteHub';
 import { HomeSection } from './components/HomeSection';
 import { IntroOverlay } from './components/IntroOverlay';
 import { JoinerSection, makeMainJoinClip } from './components/JoinerSection';
+import { MiniPlayerBar } from './components/MiniPlayerBar';
 import { MoreSection } from './components/MoreSection';
 import { OverlaySection } from './components/OverlaySection';
-import RemoteController from './components/RemoteController';
 import { TopNav } from './components/TopNav';
 import { BRAND_CONFIG } from './config/brand';
 import type {
@@ -180,9 +183,24 @@ function trimHistoryByCaps(entries: HistoryEntry[]): HistoryEntry[] {
 
 export default function App() {
   const [showIntro, setShowIntro] = useState(true);
+  const [studioMode, setStudioMode] = useState<'editor' | 'player' | 'group-hub'>('editor');
+  const [isPlayerFullScreen, setIsPlayerFullScreen] = useState(true);
   const [activeSection, setActiveSection] = useState<ToolSection>('home');
   const [slideDirection, setSlideDirection] = useState<1 | -1>(1);
+  const mediaPlayer = useEventMediaPlayer();
 
+  // Lock background page scrolling whenever Player, Queue, or Group views/modals are open
+  useEffect(() => {
+    if (studioMode !== 'editor') {
+      const prevOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+      return () => {
+        document.body.style.overflow = prevOverflow;
+      };
+    }
+  }, [studioMode]);
+
+  // Active Audio Project State
   const [activeBuffer, setActiveBuffer] = useState<AudioBuffer | null>(null);
   const [fileName, setFileName] = useState<string>('');
   const [selection, setSelection] = useState<TimeSelection | null>(null);
@@ -193,9 +211,11 @@ export default function App() {
   const [clipboardBuffer, setClipboardBuffer] = useState<AudioBuffer | null>(null);
   const [, setBufferVersion] = useState(0);
 
+  // Unified Undo/Redo History (up to 20 logical steps, capped at 10 distinct AudioBuffers)
   const [historyPast, setHistoryPast] = useState<HistoryEntry[]>([]);
   const [historyFuture, setHistoryFuture] = useState<HistoryEntry[]>([]);
 
+  // Upload & Link Import State
   const [isDecoding, setIsDecoding] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isImportingLink, setIsImportingLink] = useState(false);
@@ -204,9 +224,11 @@ export default function App() {
   const [demoNotice, setDemoNotice] = useState<string | null>(null);
   const [focusLinkTrigger, setFocusLinkTrigger] = useState(0);
 
+  // Shared Transport Playback State
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
 
+  // Export Modal State
   const [exportTarget, setExportTarget] = useState<{
     buffer: AudioBuffer;
     fileName: string;
@@ -224,6 +246,7 @@ export default function App() {
     null
   );
 
+  // Live synchronous ref to full editable project snapshot for drag-coalesced Undo/Redo
   const stateRef = useRef<{
     activeBuffer: AudioBuffer | null;
     selection: TimeSelection | null;
@@ -290,6 +313,7 @@ export default function App() {
       document.head.appendChild(ogUrl);
     }
     ogUrl.content = canonicalUrl;
+    wakeUpAudioBackend('startup');
   }, []);
 
   useEffect(() => {
@@ -433,6 +457,7 @@ export default function App() {
 
   const handleBeginDragHistory = useCallback(
     (label: string) => {
+      // Finalize any open drag cleanly before starting a new one
       if (pendingDragRef.current) {
         handleEndDragHistory();
       }
@@ -444,6 +469,7 @@ export default function App() {
     [captureCurrentSnapshot, handleEndDragHistory]
   );
 
+  // Fallback global pointerup/pointercancel so a release outside the slider always commits 1 step
   useEffect(() => {
     const onGlobalPointerEnd = () => {
       if (pendingDragRef.current) {
@@ -471,6 +497,7 @@ export default function App() {
 
   const handleRecordCoalescedHistory = useCallback(
     (key: string, label: string) => {
+      // Pointer drags are already handled cleanly by begin/endDragHistory
       if (pendingDragRef.current) return;
       const now = Date.now();
       const prev = coalesceRef.current;
@@ -486,6 +513,7 @@ export default function App() {
     [captureCurrentSnapshot, pushHistorySnapshot]
   );
 
+  // Lifted state updaters that also keep stateRef synchronously up-to-date for same-frame drags
   const handleSelectionChange = useCallback((next: TimeSelection | null) => {
     stateRef.current.selection = next;
     setSelection(next);
@@ -515,7 +543,13 @@ export default function App() {
 
   const navigateToSection = useCallback(
     (next: ToolSection) => {
-      if (next === activeSection) return;
+      if (studioMode !== 'editor') {
+        setStudioMode('editor');
+        if (next === activeSection) return;
+      } else if (next === activeSection) {
+        return;
+      }
+      // Auto-commit any pending edits in the current section (e.g. Joiner or Overlay)
       if (commitPendingRef.current) {
         const committedOk = commitPendingRef.current();
         if (!committedOk) return;
@@ -526,7 +560,7 @@ export default function App() {
       setSlideDirection(nextIdx >= currIdx ? 1 : -1);
       setActiveSection(next);
     },
-    [activeSection, stopPlayback]
+    [activeSection, stopPlayback, studioMode]
   );
 
   const initializeProjectWithBuffer = useCallback((decoded: AudioBuffer, name: string) => {
@@ -793,8 +827,10 @@ export default function App() {
     el?.scrollIntoView({ behavior: 'smooth' });
   }, []);
 
+  // Keyboard shortcuts (Space = Play/Pause, Ctrl/Cmd+Z = Undo/Redo, Alt+Arrows = Section navigation)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (studioMode !== 'editor') return;
       const target = e.target as HTMLElement | null;
       const isTextInput =
         target &&
@@ -831,8 +867,9 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeBuffer, activeSection, exportTarget, handleRedo, handleTogglePlay, handleUndo, navigateToSection]);
+  }, [activeBuffer, activeSection, exportTarget, handleRedo, handleTogglePlay, handleUndo, navigateToSection, studioMode]);
 
+  // Swipe-based horizontal navigation (yields when interacting with waveform/controls)
   const onWorkspacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
     const isLocked = Boolean(
@@ -858,12 +895,17 @@ export default function App() {
     }
   };
 
-  const isEditingView = Boolean(activeBuffer) || activeSection !== 'home';
+  const isEditingView = Boolean(activeBuffer) || activeSection !== 'home' || studioMode !== 'editor';
+  const showMiniPlayer =
+    studioMode === 'editor' &&
+    (mediaPlayer.tracks.length > 0 || mediaPlayer.roomRole !== 'none');
 
   return (
     <div className="relative min-h-screen flex flex-col bg-[#070709] text-[#F5F3EE]">
+      {/* Opening 2-Second Right -> Center -> Left Swipe Card */}
       {showIntro && <IntroOverlay onComplete={() => setShowIntro(false)} />}
 
+      {/* Hidden Global Audio Upload Input */}
       <input
         ref={globalFileInputRef}
         type="file"
@@ -876,6 +918,7 @@ export default function App() {
         }}
       />
 
+      {/* Provided Dark Drum-Kit Stage Background + Dynamic Dark/Blur Overlay */}
       <div className="fixed inset-0 z-0 pointer-events-none">
         <img
           src={BRAND_CONFIG.heroBackgroundImage}
@@ -892,6 +935,7 @@ export default function App() {
         />
       </div>
 
+      {/* Top Navigation Bar */}
       <TopNav
         activeSection={activeSection}
         hasAudio={Boolean(activeBuffer)}
@@ -911,202 +955,338 @@ export default function App() {
         }}
       />
 
+      {/* Main Studio Workspace & Swipe Container */}
       <main
-        onPointerDown={onWorkspacePointerDown}
-        onPointerUp={onWorkspacePointerUp}
+        onPointerDown={studioMode === 'editor' ? onWorkspacePointerDown : undefined}
+        onPointerUp={studioMode === 'editor' ? onWorkspacePointerUp : undefined}
         className="relative z-10 flex-1 flex flex-col"
       >
-        <AnimatePresence>
-          {activeBuffer && (
-            <motion.div
-              initial={{ opacity: 0, y: -14, scale: 0.98 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -14 }}
-              transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-              className="mx-auto w-full max-w-6xl px-4 pt-5"
-            >
-              <GlobalWorkspaceHeader
-                fileName={fileName}
-                duration={activeBuffer.duration}
-                currentTime={currentTime}
-                sampleRate={activeBuffer.sampleRate}
-                channels={activeBuffer.numberOfChannels}
-                isPlaying={isPlaying}
-                canUndo={historyPast.length > 0}
-                canRedo={historyFuture.length > 0}
-                undoLabel={historyPast[historyPast.length - 1]?.label}
-                redoLabel={historyFuture[0]?.label}
-                undoCount={historyPast.length}
-                onUndo={handleUndo}
-                onRedo={handleRedo}
-                onTogglePlay={handleTogglePlay}
-                onStop={() => stopPlayback(true)}
-                onReplaceFile={() => globalFileInputRef.current?.click()}
-                onClearProject={handleClearProject}
-              />
-            </motion.div>
-          )}
-        </AnimatePresence>
-
-        <div className="flex-1 overflow-x-hidden">
-          <AnimatePresence mode="wait" custom={slideDirection}>
-            <motion.section
-              key={activeSection}
-              custom={slideDirection}
-              initial={{ opacity: 0, x: slideDirection * 48 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: slideDirection * -48 }}
-              transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-              className="w-full"
-            >
-              <ErrorBoundary
-                resetKey={activeSection}
-                sectionName={activeSection.charAt(0).toUpperCase() + activeSection.slice(1)}
-                onResetToHome={() => navigateToSection('home')}
-              >
-                {activeSection === 'home' && (
-                  <HomeSection
-                    activeBuffer={activeBuffer}
+        {studioMode === 'player' ? (
+          <EventMediaPlayer
+            tracks={mediaPlayer.tracks}
+            currentIndex={mediaPlayer.currentIndex}
+            isPlaying={mediaPlayer.isPlaying}
+            currentTime={mediaPlayer.currentTime}
+            duration={mediaPlayer.duration}
+            repeatMode={mediaPlayer.repeatMode}
+            sound={mediaPlayer.sound}
+            playerError={mediaPlayer.playerError}
+            isLoadingFiles={mediaPlayer.isLoadingFiles}
+            isFullScreen={isPlayerFullScreen}
+            roomRole={mediaPlayer.roomRole}
+            roomState={mediaPlayer.roomState}
+            roomError={mediaPlayer.roomError}
+            requestNotice={mediaPlayer.requestNotice}
+            isSyncingCommand={mediaPlayer.isSyncingCommand}
+            onBack={() => setStudioMode('editor')}
+            onMinimizeToQueue={() => setIsPlayerFullScreen(false)}
+            onExpandFullScreen={() => setIsPlayerFullScreen(true)}
+            onAddFiles={(files) => {
+              const added = mediaPlayer.addAudioFiles(files);
+              if (added) setIsPlayerFullScreen(true);
+            }}
+            onPickFolder={(fallback) => {
+              void mediaPlayer.pickAudioFolder(fallback).then((added) => {
+                if (added) setIsPlayerFullScreen(true);
+              });
+            }}
+            onSelectTrack={(idx) => {
+              stopPlayback(false);
+              void mediaPlayer.loadAndPlayTrack(idx, true, true);
+              setIsPlayerFullScreen(true);
+            }}
+            onTogglePlay={() => {
+              stopPlayback(false);
+              void mediaPlayer.togglePlayPause();
+            }}
+            onPrev={() => {
+              stopPlayback(false);
+              void mediaPlayer.playPrev();
+            }}
+            onNext={() => {
+              stopPlayback(false);
+              void mediaPlayer.playNext(false);
+            }}
+            onSeek={mediaPlayer.seekTo}
+            onCycleRepeat={mediaPlayer.cycleRepeatMode}
+            onRemoveTrack={mediaPlayer.removeTrackAt}
+            onApplyPreset={mediaPlayer.applySoundPreset}
+            onUpdateSound={mediaPlayer.updateSoundSettings}
+            onResetSound={mediaPlayer.resetSoundSettings}
+            onCreateGroupFromPlayer={async (name, password) => {
+              await mediaPlayer.createHostGroup(name, password);
+            }}
+            onOpenGroupHub={() => setStudioMode('group-hub')}
+            onLeaveRoom={mediaPlayer.leaveRoom}
+            onToggleControlMode={() => void mediaPlayer.toggleHostControlMode()}
+            onRespondToRequest={(req, approved) =>
+              void mediaPlayer.respondToMemberRequest(req, approved)
+            }
+            onMemberAction={(action, options) =>
+              void mediaPlayer.triggerMemberAction(action, options)
+            }
+          />
+        ) : studioMode === 'group-hub' ? (
+          <GroupRemoteHub
+            onBack={() =>
+              setStudioMode(
+                mediaPlayer.tracks.length > 0 || mediaPlayer.roomRole !== 'none'
+                  ? 'player'
+                  : 'editor'
+              )
+            }
+            onCreateGroup={async (name, password) => {
+              await mediaPlayer.createHostGroup(name, password);
+              setIsPlayerFullScreen(true);
+              setStudioMode('player');
+            }}
+            onJoinGroup={async (code, password, nickname) => {
+              await mediaPlayer.joinMemberGroup(code, password, nickname);
+              setIsPlayerFullScreen(true);
+              setStudioMode('player');
+            }}
+          />
+        ) : (
+          <>
+            {/* Global Workspace Header (Visible once audio is loaded) */}
+            <AnimatePresence>
+              {activeBuffer && (
+                <motion.div
+                  initial={{ opacity: 0, y: -14, scale: 0.98 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: -14 }}
+                  transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+                  className="mx-auto w-full max-w-6xl px-4 pt-5"
+                >
+                  <GlobalWorkspaceHeader
                     fileName={fileName}
+                    duration={activeBuffer.duration}
                     currentTime={currentTime}
-                    isDecoding={isDecoding}
-                    error={uploadError}
-                    isImportingLink={isImportingLink}
-                    linkStatus={linkStatus}
-                    linkError={linkError}
-                    demoNotice={demoNotice}
-                    focusLinkTrigger={focusLinkTrigger}
-                    onFileSelected={(f) => void handleFileUpload(f)}
-                    onImportLink={(url) => void handleImportLink(url)}
-                    onClearLinkError={() => setLinkError(null)}
-                    onNavigateTool={navigateToSection}
-                    onSeek={handleSeek}
+                    sampleRate={activeBuffer.sampleRate}
+                    channels={activeBuffer.numberOfChannels}
+                    isPlaying={isPlaying}
+                    canUndo={historyPast.length > 0}
+                    canRedo={historyFuture.length > 0}
+                    undoLabel={historyPast[historyPast.length - 1]?.label}
+                    redoLabel={historyFuture[0]?.label}
+                    undoCount={historyPast.length}
+                    onUndo={handleUndo}
+                    onRedo={handleRedo}
+                    onTogglePlay={handleTogglePlay}
+                    onStop={() => stopPlayback(true)}
+                    onReplaceFile={() => globalFileInputRef.current?.click()}
+                    onClearProject={handleClearProject}
                   />
-                )}
+                </motion.div>
+              )}
+            </AnimatePresence>
 
-                {activeSection === 'cutter' && (
-                  <CutterSection
-                    activeBuffer={activeBuffer}
-                    currentTime={currentTime}
-                    selection={selection}
-                    cutterParams={cutterParams}
-                    onSeek={handleSeek}
-                    onSelectionChange={handleSelectionChange}
-                    onCutterParamsChange={handleCutterParamsChange}
-                    onBeginDragHistory={handleBeginDragHistory}
-                    onEndDragHistory={handleEndDragHistory}
-                    onRecordDiscreteHistory={handleRecordDiscreteHistory}
-                    onRecordCoalescedHistory={handleRecordCoalescedHistory}
-                    onPreviewRegion={handlePreviewRegion}
-                    onCommitEdit={handleCommitEdit}
-                    onExport={() =>
-                      activeBuffer &&
-                      setExportTarget({ buffer: activeBuffer, fileName: fileName || 'cut-audio' })
-                    }
-                    onNext={() => navigateToSection('joiner')}
-                    onUploadRequest={() => globalFileInputRef.current?.click()}
-                  />
-                )}
+            {/* Smooth Swipe-Transitioned Active Tool Section */}
+            <div className="flex-1 overflow-x-hidden">
+              <AnimatePresence mode="wait" custom={slideDirection}>
+                <motion.section
+                  key={activeSection}
+                  custom={slideDirection}
+                  initial={{ opacity: 0, x: slideDirection * 48 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: slideDirection * -48 }}
+                  transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+                  className="w-full"
+                >
+                  <ErrorBoundary
+                    resetKey={activeSection}
+                    sectionName={activeSection.charAt(0).toUpperCase() + activeSection.slice(1)}
+                    onResetToHome={() => navigateToSection('home')}
+                  >
+                    {activeSection === 'home' && (
+                      <HomeSection
+                        activeBuffer={activeBuffer}
+                        fileName={fileName}
+                        currentTime={currentTime}
+                        isDecoding={isDecoding}
+                        error={uploadError}
+                        isImportingLink={isImportingLink}
+                        linkStatus={linkStatus}
+                        linkError={linkError}
+                        demoNotice={demoNotice}
+                        focusLinkTrigger={focusLinkTrigger}
+                        onFileSelected={(f) => void handleFileUpload(f)}
+                        onImportLink={(url) => void handleImportLink(url)}
+                        onClearLinkError={() => setLinkError(null)}
+                        onNavigateTool={navigateToSection}
+                        onSeek={handleSeek}
+                        onOpenMediaPlayer={() => {
+                          stopPlayback(false);
+                          setIsPlayerFullScreen(true);
+                          setStudioMode('player');
+                        }}
+                        onOpenGroupHub={() => {
+                          stopPlayback(false);
+                          setStudioMode('group-hub');
+                        }}
+                      />
+                    )}
 
-                {activeSection === 'joiner' && (
-                  <JoinerSection
-                    activeBuffer={activeBuffer}
-                    activeFileName={fileName}
-                    clips={joinerClips}
-                    onClipsChange={handleJoinerClipsChange}
-                    onBeginDragHistory={handleBeginDragHistory}
-                    onEndDragHistory={handleEndDragHistory}
-                    onRecordDiscreteHistory={handleRecordDiscreteHistory}
-                    onRecordCoalescedHistory={handleRecordCoalescedHistory}
-                    commitPendingRef={commitPendingRef}
-                    getExportBufferRef={getExportBufferRef}
-                    onCommitEdit={(buf, label, overrides) =>
-                      handleCommitEdit(buf, label, null, overrides)
-                    }
-                    onExportCustomBuffer={(buf, name) =>
-                      setExportTarget({ buffer: buf, fileName: name })
-                    }
-                    onNext={() => navigateToSection('overlay')}
-                  />
-                )}
+                    {activeSection === 'cutter' && (
+                      <CutterSection
+                        activeBuffer={activeBuffer}
+                        currentTime={currentTime}
+                        selection={selection}
+                        cutterParams={cutterParams}
+                        onSeek={handleSeek}
+                        onSelectionChange={handleSelectionChange}
+                        onCutterParamsChange={handleCutterParamsChange}
+                        onBeginDragHistory={handleBeginDragHistory}
+                        onEndDragHistory={handleEndDragHistory}
+                        onRecordDiscreteHistory={handleRecordDiscreteHistory}
+                        onRecordCoalescedHistory={handleRecordCoalescedHistory}
+                        onPreviewRegion={handlePreviewRegion}
+                        onCommitEdit={handleCommitEdit}
+                        onExport={() =>
+                          activeBuffer &&
+                          setExportTarget({ buffer: activeBuffer, fileName: fileName || 'cut-audio' })
+                        }
+                        onNext={() => navigateToSection('joiner')}
+                        onUploadRequest={() => globalFileInputRef.current?.click()}
+                      />
+                    )}
 
-                {activeSection === 'overlay' && (
-                  <OverlaySection
-                    activeBuffer={activeBuffer}
-                    activeFileName={fileName}
-                    overlayState={overlayState}
-                    onOverlayStateChange={handleOverlayStateChange}
-                    onBeginDragHistory={handleBeginDragHistory}
-                    onEndDragHistory={handleEndDragHistory}
-                    onRecordDiscreteHistory={handleRecordDiscreteHistory}
-                    onRecordCoalescedHistory={handleRecordCoalescedHistory}
-                    commitPendingRef={commitPendingRef}
-                    getExportBufferRef={getExportBufferRef}
-                    onCommitEdit={(buf, label, overrides) =>
-                      handleCommitEdit(buf, label, null, overrides)
-                    }
-                    onExportCustomBuffer={(buf, name) =>
-                      setExportTarget({ buffer: buf, fileName: name })
-                    }
-                    onNext={() => navigateToSection('more')}
-                    onUploadRequest={() => globalFileInputRef.current?.click()}
-                  />
-                )}
+                    {activeSection === 'joiner' && (
+                      <JoinerSection
+                        activeBuffer={activeBuffer}
+                        activeFileName={fileName}
+                        clips={joinerClips}
+                        onClipsChange={handleJoinerClipsChange}
+                        onBeginDragHistory={handleBeginDragHistory}
+                        onEndDragHistory={handleEndDragHistory}
+                        onRecordDiscreteHistory={handleRecordDiscreteHistory}
+                        onRecordCoalescedHistory={handleRecordCoalescedHistory}
+                        commitPendingRef={commitPendingRef}
+                        getExportBufferRef={getExportBufferRef}
+                        onCommitEdit={(buf, label, overrides) =>
+                          handleCommitEdit(buf, label, null, overrides)
+                        }
+                        onExportCustomBuffer={(buf, name) =>
+                          setExportTarget({ buffer: buf, fileName: name })
+                        }
+                        onNext={() => navigateToSection('overlay')}
+                      />
+                    )}
 
-                {activeSection === 'more' && (
-                  <MoreSection
-                    activeBuffer={activeBuffer}
-                    currentTime={currentTime}
-                    selection={selection}
-                    clipboardBuffer={clipboardBuffer}
-                    moreParams={moreParams}
-                    isGlobalPlaying={isPlaying}
-                    onSeek={handleSeek}
-                    onSyncPlaybackTime={handleSyncPlaybackTime}
-                    onStopGlobalPlayback={() => stopPlayback(false)}
-                    onSelectionChange={handleSelectionChange}
-                    onMoreParamsChange={handleMoreParamsChange}
-                    onBeginDragHistory={handleBeginDragHistory}
-                    onEndDragHistory={handleEndDragHistory}
-                    onRecordDiscreteHistory={handleRecordDiscreteHistory}
-                    onRecordCoalescedHistory={handleRecordCoalescedHistory}
-                    onCopyRegion={setClipboardBuffer}
-                    onCommitEdit={handleCommitEdit}
-                    onExport={() =>
-                      activeBuffer &&
-                      setExportTarget({ buffer: activeBuffer, fileName: fileName || 'mastered-audio' })
-                    }
-                    onUploadRequest={() => globalFileInputRef.current?.click()}
-                  />
-                )}
-              </ErrorBoundary>
-            </motion.section>
-          </AnimatePresence>
-        </div>
+                    {activeSection === 'overlay' && (
+                      <OverlaySection
+                        activeBuffer={activeBuffer}
+                        activeFileName={fileName}
+                        overlayState={overlayState}
+                        onOverlayStateChange={handleOverlayStateChange}
+                        onBeginDragHistory={handleBeginDragHistory}
+                        onEndDragHistory={handleEndDragHistory}
+                        onRecordDiscreteHistory={handleRecordDiscreteHistory}
+                        onRecordCoalescedHistory={handleRecordCoalescedHistory}
+                        commitPendingRef={commitPendingRef}
+                        getExportBufferRef={getExportBufferRef}
+                        onCommitEdit={(buf, label, overrides) =>
+                          handleCommitEdit(buf, label, null, overrides)
+                        }
+                        onExportCustomBuffer={(buf, name) =>
+                          setExportTarget({ buffer: buf, fileName: name })
+                        }
+                        onNext={() => navigateToSection('more')}
+                        onUploadRequest={() => globalFileInputRef.current?.click()}
+                      />
+                    )}
 
-        <div className="mx-auto mt-4 flex items-center justify-center gap-2 px-4">
-          {SECTION_ORDER.map((sec) => (
-            <button
-              key={sec}
-              type="button"
-              onClick={() => navigateToSection(sec)}
-              aria-label={`Switch to ${sec}`}
-              className={`h-2 rounded-full transition-all cursor-pointer ${
-                activeSection === sec
-                  ? 'w-7 bg-[#E5C158]'
-                  : 'w-2 bg-white/25 hover:bg-white/45'
-              }`}
-            />
-          ))}
-        </div>
+                    {activeSection === 'more' && (
+                      <MoreSection
+                        activeBuffer={activeBuffer}
+                        currentTime={currentTime}
+                        selection={selection}
+                        clipboardBuffer={clipboardBuffer}
+                        moreParams={moreParams}
+                        isGlobalPlaying={isPlaying}
+                        onSeek={handleSeek}
+                        onSyncPlaybackTime={handleSyncPlaybackTime}
+                        onStopGlobalPlayback={() => stopPlayback(false)}
+                        onSelectionChange={handleSelectionChange}
+                        onMoreParamsChange={handleMoreParamsChange}
+                        onBeginDragHistory={handleBeginDragHistory}
+                        onEndDragHistory={handleEndDragHistory}
+                        onRecordDiscreteHistory={handleRecordDiscreteHistory}
+                        onRecordCoalescedHistory={handleRecordCoalescedHistory}
+                        onCopyRegion={setClipboardBuffer}
+                        onCommitEdit={handleCommitEdit}
+                        onExport={() =>
+                          activeBuffer &&
+                          setExportTarget({ buffer: activeBuffer, fileName: fileName || 'mastered-audio' })
+                        }
+                        onUploadRequest={() => globalFileInputRef.current?.click()}
+                      />
+                    )}
+                  </ErrorBoundary>
+                </motion.section>
+              </AnimatePresence>
+            </div>
 
-        <div className="mx-auto w-full max-w-6xl px-4 mt-8 mb-6">
-          <RemoteController />
-        </div>
+            {/* Subtle Swipe Indicator Dots */}
+            <div className="mx-auto mt-4 flex items-center justify-center gap-2 px-4">
+              {SECTION_ORDER.map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  onClick={() => navigateToSection(sec)}
+                  aria-label={`Switch to ${sec}`}
+                  className={`h-2 rounded-full transition-all cursor-pointer ${
+                    activeSection === sec
+                      ? 'w-7 bg-[#E5C158]'
+                      : 'w-2 bg-white/25 hover:bg-white/45'
+                  }`}
+                />
+              ))}
+            </div>
+          </>
+        )}
       </main>
 
+      {/* Compact Persistent Mini-Player Bar when returning to Studio while audio/group is active */}
+      {showMiniPlayer && (
+        <MiniPlayerBar
+          currentTrack={mediaPlayer.currentTrack}
+          isPlaying={mediaPlayer.isPlaying}
+          currentTime={mediaPlayer.currentTime}
+          duration={mediaPlayer.duration}
+          roomRole={mediaPlayer.roomRole}
+          roomState={mediaPlayer.roomState}
+          onTogglePlay={() => {
+            if (mediaPlayer.roomRole === 'member' && mediaPlayer.roomState) {
+              void mediaPlayer.triggerMemberAction(
+                mediaPlayer.roomState.isPlaying ? 'pause' : 'play',
+                { index: mediaPlayer.roomState.currentIndex }
+              );
+            } else {
+              stopPlayback(false);
+              void mediaPlayer.togglePlayPause();
+            }
+          }}
+          onNext={() => {
+            if (mediaPlayer.roomRole === 'member') {
+              void mediaPlayer.triggerMemberAction('next');
+            } else {
+              stopPlayback(false);
+              void mediaPlayer.playNext(false);
+            }
+          }}
+          onOpenPlayer={() => {
+            setIsPlayerFullScreen(true);
+            setStudioMode('player');
+          }}
+          onDismiss={mediaPlayer.stopAndDismissPlayer}
+        />
+      )}
+
+      {/* Contact Section at Bottom */}
       <ContactSection />
 
+      {/* WAV & MP3 Export Dialog */}
       <ExportModal
         isOpen={Boolean(exportTarget)}
         buffer={exportTarget?.buffer ?? null}
