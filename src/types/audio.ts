@@ -78,3 +78,81 @@ export interface HistoryEntry {
   label: string;
   snapshot: ProjectSnapshot;
 }
+
+export type RepeatMode = 'off' | 'one' | 'all';
+
+export type RoomControlMode = 'approval' | 'direct';
+
+export type RoomCommandAction =
+  | 'play'
+  | 'pause'
+  | 'prev'
+  | 'next'
+  | 'select'
+  | 'repeat'
+  | 'tracks'
+  | 'mode';
+
+export interface PlayerTrack {
+  id: string;
+  name: string;
+  duration: number;
+  file?: File;
+  handle?: FileSystemFileHandle;
+}
+
+export type SoundPresetId =
+  | 'flat'
+  | 'deep-bass'
+  | 'stage-live'
+  | 'vocal-clear'
+  | 'club'
+  | 'custom';
+
+export interface PlayerSoundSettings {
+  preset: SoundPresetId;
+  bassDb: number; // 0 to +15 dB (100 Hz lowshelf)
+  midDb: number; // -8 to +10 dB (1000 Hz peaking)
+  trebleDb: number; // -8 to +12 dB (4500 Hz highshelf)
+  speed: number; // 0.5 to 2.0 (preservesPitch = true)
+  volume: number; // 0 to 1
+  shuffle: boolean;
+}
+
+export interface SerializedRoomTrack {
+  id: string;
+  name: string;
+  duration: number;
+}
+
+export interface RoomRequest {
+  id: string;
+  action: RoomCommandAction;
+  index?: number;
+  trackName?: string;
+  repeatMode?: RepeatMode;
+  requestedBy: string;
+  createdAt?: number;
+}
+
+export interface RoomSummary {
+  code: string;
+  name: string;
+  members: number;
+  maxMembers: number;
+}
+
+export interface RoomState {
+  code: string;
+  name: string;
+  tracks: SerializedRoomTrack[];
+  currentIndex: number;
+  isPlaying: boolean;
+  repeatMode: RepeatMode;
+  members: number;
+  maxMembers: number;
+  commandSeq: number;
+  controlMode: RoomControlMode;
+  pendingRequests: RoomRequest[];
+}
+
