@@ -976,6 +976,7 @@ export default function App() {
             roomRole={mediaPlayer.roomRole}
             roomState={mediaPlayer.roomState}
             roomError={mediaPlayer.roomError}
+            isReconnecting={mediaPlayer.isReconnecting}
             requestNotice={mediaPlayer.requestNotice}
             isSyncingCommand={mediaPlayer.isSyncingCommand}
             onBack={() => setStudioMode('editor')}
@@ -1010,6 +1011,7 @@ export default function App() {
             onSeek={mediaPlayer.seekTo}
             onCycleRepeat={mediaPlayer.cycleRepeatMode}
             onRemoveTrack={mediaPlayer.removeTrackAt}
+            onMoveTrack={mediaPlayer.moveTrack}
             onApplyPreset={mediaPlayer.applySoundPreset}
             onUpdateSound={mediaPlayer.updateSoundSettings}
             onResetSound={mediaPlayer.resetSoundSettings}
