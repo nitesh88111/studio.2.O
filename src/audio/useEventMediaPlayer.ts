@@ -3,8 +3,10 @@ import { getAudioContext } from './audioEngine';
 import {
   approveRoomRequest,
   createRoom,
+  getOrCreateMemberId,
   getRoomState,
   joinRoom,
+  leaveRoomRemote,
   sendRoomCommand,
   sendRoomRequest,
 } from '../services/roomApi';
@@ -152,8 +154,10 @@ export function useEventMediaPlayer() {
   const [roomState, setRoomState] = useState<RoomState | null>(null);
   const [memberNickname, setMemberNickname] = useState('Member');
   const [roomError, setRoomError] = useState<string | null>(null);
+  const [isReconnecting, setIsReconnecting] = useState(false);
   const [requestNotice, setRequestNotice] = useState<string | null>(null);
   const [isSyncingCommand, setIsSyncingCommand] = useState(false);
+  const [memberTimeTick, setMemberTimeTick] = useState(0);
 
   // Persistent Audio Element + Web Audio 3-Band EQ & Compressor Graph
   const audioElRef = useRef<HTMLAudioElement | null>(null);
@@ -169,7 +173,7 @@ export function useEventMediaPlayer() {
     gain: GainNode;
   } | null>(null);
 
-  // Live Refs for async handlers & 1s polling loop
+  // Live Refs for async handlers & 600ms polling loop
   const tracksRef = useRef(tracks);
   tracksRef.current = tracks;
   const currentIndexRef = useRef(currentIndex);
@@ -186,6 +190,18 @@ export function useEventMediaPlayer() {
   roomStateRef.current = roomState;
   const lastCommandSeqRef = useRef(0);
   const localPushGuardUntilRef = useRef(0);
+  const memberOptimisticGuardUntilRef = useRef(0);
+  const optimisticMemberPatchRef = useRef<{
+    isPlaying?: boolean;
+    currentIndex?: number;
+    repeatMode?: RepeatMode;
+  }>({});
+  const consecutivePollFailuresRef = useRef(0);
+  const memberProgressAnchorRef = useRef<{
+    time: number;
+    syncedAt: number;
+    trackIdx: number;
+  }>({ time: 0, syncedAt: Date.now(), trackIdx: 0 });
   const probeRunIdRef = useRef(0);
   const noticeTimerRef = useRef<number | null>(null);
   const playNextRef = useRef<(fromEnded?: boolean) => Promise<void>>(async () => {});
@@ -347,6 +363,17 @@ export function useEventMediaPlayer() {
     }
   }, [sound]);
 
+  const isTransientConnectionError = useCallback((err: unknown): boolean => {
+    const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+    return (
+      msg.includes('failed to fetch') ||
+      msg.includes('network') ||
+      msg.includes('timed out') ||
+      msg.includes('unable to reach') ||
+      msg.includes('load failed')
+    );
+  }, []);
+
   const syncHostCommand = useCallback(
     async (
       action: RoomCommandAction,
@@ -361,6 +388,20 @@ export function useEventMediaPlayer() {
       if (roomRoleRef.current !== 'host' || !state) return;
 
       localPushGuardUntilRef.current = Date.now() + 1800;
+
+      // Optimistic Host room state update
+      setRoomState((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          isPlaying: action === 'play' ? true : action === 'pause' ? false : prev.isPlaying,
+          currentIndex: overrides?.index ?? prev.currentIndex,
+          tracks: overrides?.tracks ?? prev.tracks,
+          repeatMode: overrides?.repeatMode ?? prev.repeatMode,
+          controlMode: overrides?.controlMode ?? prev.controlMode,
+        };
+      });
+
       try {
         const updated = await sendRoomCommand({
           code: state.code,
@@ -371,12 +412,18 @@ export function useEventMediaPlayer() {
           controlMode: overrides?.controlMode,
         });
         lastCommandSeqRef.current = Math.max(lastCommandSeqRef.current, updated.commandSeq);
+        setIsReconnecting(false);
+        setRoomError(null);
         setRoomState(updated);
       } catch (err) {
-        setRoomError(err instanceof Error ? err.message : 'Unable to sync group playback.');
+        if (isTransientConnectionError(err)) {
+          setIsReconnecting(true);
+        } else {
+          setRoomError(err instanceof Error ? err.message : 'Unable to sync group playback.');
+        }
       }
     },
-    []
+    [isTransientConnectionError]
   );
 
   const loadAndPlayTrack = useCallback(
@@ -715,6 +762,7 @@ export function useEventMediaPlayer() {
       tracksRef.current = next;
       setTracks(next);
 
+      let nextIndexForRoom = currentIndexRef.current;
       if (next.length === 0) {
         if (audioElRef.current) {
           audioElRef.current.pause();
@@ -725,21 +773,64 @@ export function useEventMediaPlayer() {
         setCurrentTime(0);
         setDuration(0);
         setCurrentIndex(0);
+        currentIndexRef.current = 0;
+        nextIndexForRoom = 0;
       } else if (idx === currentIndexRef.current) {
         const nextPlayIdx = Math.min(idx, next.length - 1);
         loadedTrackIdRef.current = null;
+        nextIndexForRoom = nextPlayIdx;
         void loadAndPlayTrack(nextPlayIdx, isPlayingRef.current, true);
       } else if (idx < currentIndexRef.current) {
         const shifted = Math.max(0, currentIndexRef.current - 1);
         currentIndexRef.current = shifted;
         setCurrentIndex(shifted);
+        nextIndexForRoom = shifted;
       }
 
       if (roomRoleRef.current === 'host') {
-        void syncHostCommand('tracks', { tracks: serializeTracks(next) });
+        void syncHostCommand('tracks', {
+          tracks: serializeTracks(next),
+          index: nextIndexForRoom,
+        });
       }
     },
     [loadAndPlayTrack, syncHostCommand]
+  );
+
+  const moveTrack = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      const list = [...tracksRef.current];
+      if (
+        fromIndex < 0 ||
+        fromIndex >= list.length ||
+        toIndex < 0 ||
+        toIndex >= list.length ||
+        fromIndex === toIndex
+      ) {
+        return;
+      }
+
+      const activeTrackId = list[currentIndexRef.current]?.id;
+      const [moved] = list.splice(fromIndex, 1);
+      list.splice(toIndex, 0, moved);
+
+      const nextCurrentIdx = activeTrackId
+        ? Math.max(0, list.findIndex((t) => t.id === activeTrackId))
+        : currentIndexRef.current;
+
+      tracksRef.current = list;
+      setTracks(list);
+      currentIndexRef.current = nextCurrentIdx;
+      setCurrentIndex(nextCurrentIdx);
+
+      if (roomRoleRef.current === 'host' && roomStateRef.current) {
+        void syncHostCommand('tracks', {
+          tracks: serializeTracks(list),
+          index: nextCurrentIdx,
+        });
+      }
+    },
+    [syncHostCommand]
   );
 
   const applySoundPreset = useCallback((presetId: Exclude<SoundPresetId, 'custom'>) => {
@@ -777,6 +868,8 @@ export function useEventMediaPlayer() {
   // Create Host Group (defaults to 'approval' mode)
   const createHostGroup = useCallback(async (name: string, password: string) => {
     setRoomError(null);
+    setIsReconnecting(false);
+    consecutivePollFailuresRef.current = 0;
     const created = await createRoom({
       name,
       password,
@@ -795,10 +888,22 @@ export function useEventMediaPlayer() {
   const joinMemberGroup = useCallback(
     async (code: string, password: string, nickname?: string) => {
       setRoomError(null);
+      setIsReconnecting(false);
+      consecutivePollFailuresRef.current = 0;
       const cleanNick = nickname?.trim() || 'Member';
-      const joined = await joinRoom({ code, password, nickname: cleanNick });
+      const joined = await joinRoom({
+        code,
+        password,
+        nickname: cleanNick,
+        memberId: getOrCreateMemberId(),
+      });
       setMemberNickname(cleanNick);
       lastCommandSeqRef.current = joined.commandSeq;
+      memberProgressAnchorRef.current = {
+        time: joined.currentTime || 0,
+        syncedAt: Date.now(),
+        trackIdx: joined.currentIndex,
+      };
       setRoomRole('member');
       roomRoleRef.current = 'member';
       setRoomState(joined);
@@ -809,13 +914,43 @@ export function useEventMediaPlayer() {
   );
 
   const leaveRoom = useCallback(() => {
+    const activeCode = roomStateRef.current?.code;
     setRoomRole('none');
     roomRoleRef.current = 'none';
     setRoomState(null);
     roomStateRef.current = null;
     setRoomError(null);
+    setIsReconnecting(false);
     setRequestNotice(null);
+    consecutivePollFailuresRef.current = 0;
     lastCommandSeqRef.current = 0;
+    memberOptimisticGuardUntilRef.current = 0;
+    optimisticMemberPatchRef.current = {};
+
+    if (activeCode) {
+      void leaveRoomRemote({ code: activeCode, memberId: getOrCreateMemberId() });
+    }
+  }, []);
+
+  // Ensure slot is freed immediately on tab close / refresh / pagehide
+  useEffect(() => {
+    const handlePageExit = () => {
+      const code = roomStateRef.current?.code;
+      if (roomRoleRef.current !== 'none' && code) {
+        void leaveRoomRemote({
+          code,
+          memberId: getOrCreateMemberId(),
+          useBeacon: true,
+        });
+      }
+    };
+
+    window.addEventListener('pagehide', handlePageExit);
+    window.addEventListener('beforeunload', handlePageExit);
+    return () => {
+      window.removeEventListener('pagehide', handlePageExit);
+      window.removeEventListener('beforeunload', handlePageExit);
+    };
   }, []);
 
   const toggleHostControlMode = useCallback(async () => {
@@ -844,6 +979,7 @@ export function useEventMediaPlayer() {
           repeatMode: req.repeatMode,
         });
         lastCommandSeqRef.current = Math.max(lastCommandSeqRef.current, updated.commandSeq);
+        setIsReconnecting(false);
         setRoomState({
           ...updated,
           pendingRequests: updated.pendingRequests.filter((r) => r.id !== req.id),
@@ -871,14 +1007,26 @@ export function useEventMediaPlayer() {
           }
         }
       } catch (err) {
-        setRoomError(
-          err instanceof Error ? err.message : 'Unable to process member request right now.'
-        );
+        if (isTransientConnectionError(err)) {
+          setIsReconnecting(true);
+        } else {
+          setRoomError(
+            err instanceof Error ? err.message : 'Unable to process member request right now.'
+          );
+        }
       } finally {
         setIsSyncingCommand(false);
       }
     },
-    [cycleRepeatMode, loadAndPlayTrack, playNext, playPrev, syncHostCommand, togglePlayPause]
+    [
+      cycleRepeatMode,
+      isTransientConnectionError,
+      loadAndPlayTrack,
+      playNext,
+      playPrev,
+      syncHostCommand,
+      togglePlayPause,
+    ]
   );
 
   const triggerMemberAction = useCallback(
@@ -889,66 +1037,169 @@ export function useEventMediaPlayer() {
       const state = roomStateRef.current;
       if (roomRoleRef.current !== 'member' || !state) return;
       setRoomError(null);
-      setIsSyncingCommand(true);
 
-      try {
-        if (state.controlMode === 'approval') {
-          const updated = await sendRoomRequest({
-            code: state.code,
-            action,
-            index: options?.index,
-            trackName: options?.trackName,
-            repeatMode: options?.repeatMode,
-            requestedBy: memberNickname,
-          });
-          setRoomState(updated);
-          const label =
-            options?.trackName ||
-            (action === 'play'
-              ? 'Play'
-              : action === 'pause'
-                ? 'Pause'
-                : action === 'next'
-                  ? 'Next Track'
-                  : action === 'prev'
-                    ? 'Previous Track'
-                    : action === 'repeat'
-                      ? 'Repeat Mode'
-                      : 'Track Change');
-          showTempNotice(`Request sent to Host: ${label}`);
-        } else {
+      // Play and Pause ALWAYS go directly via POST /room/command regardless of controlMode
+      const isPlayPause = action === 'play' || action === 'pause';
+      const executeDirect = isPlayPause || state.controlMode === 'direct';
+
+      if (executeDirect) {
+        const optimisticPatch: {
+          isPlaying?: boolean;
+          currentIndex?: number;
+          repeatMode?: RepeatMode;
+        } = {};
+        if (action === 'play') optimisticPatch.isPlaying = true;
+        if (action === 'pause') optimisticPatch.isPlaying = false;
+        if (action === 'select' && typeof options?.index === 'number') {
+          optimisticPatch.currentIndex = options.index;
+          optimisticPatch.isPlaying = true;
+        }
+        if (action === 'next' && state.tracks.length > 0) {
+          optimisticPatch.currentIndex = (state.currentIndex + 1) % state.tracks.length;
+          optimisticPatch.isPlaying = true;
+        }
+        if (action === 'prev' && state.tracks.length > 0) {
+          optimisticPatch.currentIndex =
+            (state.currentIndex - 1 + state.tracks.length) % state.tracks.length;
+          optimisticPatch.isPlaying = true;
+        }
+        if (action === 'repeat' && options?.repeatMode) {
+          optimisticPatch.repeatMode = options.repeatMode;
+        }
+
+        // Instant optimistic UI update (zero 3s delay on Play/Pause)
+        optimisticMemberPatchRef.current = optimisticPatch;
+        memberOptimisticGuardUntilRef.current = Date.now() + 2200;
+        setRoomState((prev) => (prev ? { ...prev, ...optimisticPatch } : prev));
+        if (!isPlayPause) {
+          setIsSyncingCommand(true);
+        }
+
+        try {
           const updated = await sendRoomCommand({
             code: state.code,
             action,
             index: options?.index,
             repeatMode: options?.repeatMode,
           });
+          setIsReconnecting(false);
+          consecutivePollFailuresRef.current = 0;
+          lastCommandSeqRef.current = Math.max(lastCommandSeqRef.current, updated.commandSeq);
           setRoomState(updated);
+          if (action === 'select' || action === 'next' || action === 'prev') {
+            memberProgressAnchorRef.current = {
+              time: updated.currentTime || 0,
+              syncedAt: Date.now(),
+              trackIdx: updated.currentIndex,
+            };
+          }
+        } catch (err) {
+          if (isTransientConnectionError(err)) {
+            setIsReconnecting(true);
+          } else {
+            setRoomError(
+              err instanceof Error ? err.message : 'Could not send remote command to Host.'
+            );
+          }
+        } finally {
+          memberOptimisticGuardUntilRef.current = Date.now() + 500;
+          optimisticMemberPatchRef.current = {};
+          if (!isPlayPause) {
+            setIsSyncingCommand(false);
+          }
         }
+        return;
+      }
+
+      // Approval Required mode for song/repeat changes: select, next, prev, repeat
+      setIsSyncingCommand(true);
+      try {
+        const updated = await sendRoomRequest({
+          code: state.code,
+          action,
+          index: options?.index,
+          trackName: options?.trackName,
+          repeatMode: options?.repeatMode,
+          requestedBy: memberNickname,
+        });
+        setIsReconnecting(false);
+        setRoomState(updated);
+        const label =
+          options?.trackName ||
+          (action === 'next'
+            ? 'Next Track'
+            : action === 'prev'
+              ? 'Previous Track'
+              : action === 'repeat'
+                ? 'Repeat Mode'
+                : 'Track Change');
+        showTempNotice(`Request sent to Host: ${label}`);
       } catch (err) {
-        setRoomError(
-          err instanceof Error ? err.message : 'Could not send remote command to Host.'
-        );
+        if (isTransientConnectionError(err)) {
+          setIsReconnecting(true);
+          showTempNotice('Connection hiccup — retrying...');
+        } else {
+          setRoomError(
+            err instanceof Error ? err.message : 'Could not send request to Host.'
+          );
+        }
       } finally {
         setIsSyncingCommand(false);
       }
     },
-    [memberNickname, showTempNotice]
+    [isTransientConnectionError, memberNickname, showTempNotice]
   );
 
-  // 1-Second Polling Loop for Live Sync (Host + Member)
+  // Non-overlapping 600ms Polling Loop for Live Sync (Host + Member)
   useEffect(() => {
     const code = roomState?.code;
     if (roomRole === 'none' || !code) return;
 
     let cancelled = false;
-    const poll = async () => {
-      try {
-        const fresh = await getRoomState(code);
-        if (cancelled) return;
-        setRoomState(fresh);
+    let timerId: number | null = null;
+    let inFlight = false;
 
-        if (roomRoleRef.current === 'host') {
+    const scheduleNext = () => {
+      if (cancelled) return;
+      timerId = window.setTimeout(() => {
+        void pollOnce();
+      }, 600);
+    };
+
+    const pollOnce = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const fresh = await getRoomState(code, getOrCreateMemberId());
+        if (cancelled) return;
+
+        consecutivePollFailuresRef.current = 0;
+        setIsReconnecting(false);
+
+        if (roomRoleRef.current === 'member') {
+          const prevAnchor = memberProgressAnchorRef.current;
+          const serverTime = fresh.currentTime || 0;
+          const idxSwitched = fresh.currentIndex !== prevAnchor.trackIdx;
+          const estimatedNow =
+            prevAnchor.time +
+            (roomStateRef.current?.isPlaying ? (Date.now() - prevAnchor.syncedAt) / 1000 : 0);
+
+          if (idxSwitched || Math.abs(serverTime - estimatedNow) > 1.8 || !fresh.isPlaying) {
+            memberProgressAnchorRef.current = {
+              time: serverTime,
+              syncedAt: Date.now(),
+              trackIdx: fresh.currentIndex,
+            };
+          }
+
+          if (Date.now() < memberOptimisticGuardUntilRef.current) {
+            setRoomState({ ...fresh, ...optimisticMemberPatchRef.current });
+          } else {
+            lastCommandSeqRef.current = Math.max(lastCommandSeqRef.current, fresh.commandSeq);
+            setRoomState(fresh);
+          }
+        } else if (roomRoleRef.current === 'host') {
+          setRoomState(fresh);
           const isOwnRecentPush = Date.now() < localPushGuardUntilRef.current;
           if (!isOwnRecentPush && fresh.commandSeq > lastCommandSeqRef.current) {
             lastCommandSeqRef.current = fresh.commandSeq;
@@ -979,19 +1230,77 @@ export function useEventMediaPlayer() {
           }
         }
       } catch {
-        // Resilient across brief network blips
+        if (!cancelled) {
+          consecutivePollFailuresRef.current += 1;
+          if (consecutivePollFailuresRef.current >= 3) {
+            setIsReconnecting(true);
+          }
+        }
+      } finally {
+        inFlight = false;
+        scheduleNext();
       }
     };
 
-    const interval = window.setInterval(() => {
-      void poll();
-    }, 1000);
+    scheduleNext();
 
     return () => {
       cancelled = true;
-      window.clearInterval(interval);
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
     };
   }, [roomRole, roomState?.code, loadAndPlayTrack]);
+
+  // Host Live Progress Heartbeat (~1.5s while playing)
+  useEffect(() => {
+    const code = roomState?.code;
+    if (roomRole !== 'host' || !code || !isPlaying) return;
+
+    const pushProgress = async () => {
+      const el = audioElRef.current;
+      const pos = el ? el.currentTime || 0 : 0;
+      const fallbackDur = tracksRef.current[currentIndexRef.current]?.duration || 0;
+      const dur =
+        el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : fallbackDur;
+
+      try {
+        const updated = await sendRoomCommand({
+          code,
+          action: 'progress',
+          currentTime: Number(Math.max(0, pos).toFixed(1)),
+          duration: Number(Math.max(0, dur).toFixed(1)),
+        });
+        if (
+          updated.isPlaying === isPlayingRef.current &&
+          updated.currentIndex === currentIndexRef.current &&
+          updated.repeatMode === repeatModeRef.current
+        ) {
+          lastCommandSeqRef.current = Math.max(lastCommandSeqRef.current, updated.commandSeq);
+        }
+      } catch {
+        // Silent heartbeat failure; next tick or poll handles state
+      }
+    };
+
+    void pushProgress();
+    const id = window.setInterval(() => {
+      void pushProgress();
+    }, 1500);
+
+    return () => {
+      window.clearInterval(id);
+    };
+  }, [roomRole, roomState?.code, isPlaying]);
+
+  // Smooth local 250ms tick for Member progress bar display between 600ms server polls
+  useEffect(() => {
+    if (roomRole !== 'member' || !roomState?.isPlaying) return;
+    const id = window.setInterval(() => {
+      setMemberTimeTick((n) => (n + 1) % 10000);
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [roomRole, roomState?.isPlaying]);
 
   const stopAndDismissPlayer = useCallback(() => {
     if (audioElRef.current) {
@@ -1014,13 +1323,34 @@ export function useEventMediaPlayer() {
     leaveRoom();
   }, [leaveRoom]);
 
+  const memberDuration =
+    roomRole === 'member' && roomState
+      ? roomState.duration || roomState.tracks[roomState.currentIndex]?.duration || 0
+      : 0;
+  const rawMemberCurrentTime =
+    roomRole === 'member' && roomState
+      ? (() => {
+          void memberTimeTick;
+          const anchor = memberProgressAnchorRef.current;
+          if (!roomState.isPlaying) {
+            return roomState.currentTime ?? anchor.time;
+          }
+          const elapsedSinceSync = Math.max(0, (Date.now() - anchor.syncedAt) / 1000);
+          return anchor.time + elapsedSinceSync;
+        })()
+      : 0;
+  const memberCurrentTime =
+    memberDuration > 0
+      ? Math.max(0, Math.min(memberDuration, rawMemberCurrentTime))
+      : Math.max(0, rawMemberCurrentTime);
+
   return {
     tracks,
     currentIndex,
     currentTrack: tracks[currentIndex] ?? null,
     isPlaying,
-    currentTime,
-    duration: duration || tracks[currentIndex]?.duration || 0,
+    currentTime: roomRole === 'member' ? memberCurrentTime : currentTime,
+    duration: roomRole === 'member' ? memberDuration : duration || tracks[currentIndex]?.duration || 0,
     repeatMode,
     sound,
     applySoundPreset,
@@ -1037,12 +1367,14 @@ export function useEventMediaPlayer() {
     seekTo,
     cycleRepeatMode,
     removeTrackAt,
+    moveTrack,
     // Group Remote
     roomRole,
     roomState,
     memberNickname,
     roomError,
     setRoomError,
+    isReconnecting,
     requestNotice,
     isSyncingCommand,
     createHostGroup,
