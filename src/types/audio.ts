@@ -91,7 +91,8 @@ export type RoomCommandAction =
   | 'select'
   | 'repeat'
   | 'tracks'
-  | 'mode';
+  | 'mode'
+  | 'progress';
 
 export interface PlayerTrack {
   id: string;
@@ -148,6 +149,8 @@ export interface RoomState {
   tracks: SerializedRoomTrack[];
   currentIndex: number;
   isPlaying: boolean;
+  currentTime: number;
+  duration: number;
   repeatMode: RepeatMode;
   members: number;
   maxMembers: number;
