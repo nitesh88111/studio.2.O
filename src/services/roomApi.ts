@@ -10,6 +10,30 @@ import type {
 
 export const ROOM_API_BASE = 'https://studio-audio-backend.onrender.com';
 const ROOM_REQUEST_TIMEOUT_MS = 25000;
+const ROOM_POLL_TIMEOUT_MS = 8000;
+const MEMBER_ID_STORAGE_KEY = 'studio2o_group_member_id';
+
+let fallbackTabMemberId: string | null = null;
+
+export function getOrCreateMemberId(): string {
+  try {
+    const existing = window.sessionStorage.getItem(MEMBER_ID_STORAGE_KEY);
+    if (existing && existing.trim()) {
+      return existing.trim();
+    }
+    const generated =
+      typeof window.crypto?.randomUUID === 'function'
+        ? window.crypto.randomUUID()
+        : `mbr-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    window.sessionStorage.setItem(MEMBER_ID_STORAGE_KEY, generated);
+    return generated;
+  } catch {
+    if (!fallbackTabMemberId) {
+      fallbackTabMemberId = `mbr-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+    return fallbackTabMemberId;
+  }
+}
 
 class HttpError extends Error {
   status: number;
@@ -24,7 +48,10 @@ function normalizeRepeatMode(value: unknown): RepeatMode {
   return 'off';
 }
 
-function normalizeControlMode(raw: Record<string, unknown>, fallback: RoomControlMode = 'approval'): RoomControlMode {
+function normalizeControlMode(
+  raw: Record<string, unknown>,
+  fallback: RoomControlMode = 'approval'
+): RoomControlMode {
   if (raw.controlMode === 'direct' || raw.mode === 'direct') return 'direct';
   if (raw.controlMode === 'approval' || raw.mode === 'approval') return 'approval';
   if (typeof raw.approvalRequired === 'boolean') {
@@ -45,11 +72,25 @@ function normalizeAction(value: unknown): RoomCommandAction {
     value === 'select' ||
     value === 'repeat' ||
     value === 'tracks' ||
-    value === 'mode'
+    value === 'mode' ||
+    value === 'progress'
   ) {
     return value;
   }
   return 'select';
+}
+
+function normalizeNonNegativeNumber(value: unknown, fallback = 0): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return value;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  }
+  return fallback;
 }
 
 function normalizeRequests(raw: unknown): RoomRequest[] {
@@ -119,15 +160,29 @@ export function normalizeRoomState(
     unknown
   >;
 
+  const tracks = normalizeTracks(raw.tracks);
+  const currentIndex =
+    typeof raw.currentIndex === 'number' && Number.isFinite(raw.currentIndex)
+      ? Math.max(0, Math.floor(raw.currentIndex))
+      : 0;
+  const fallbackTrackDuration = tracks[currentIndex]?.duration ?? 0;
+  const rawDuration = normalizeNonNegativeNumber(
+    raw.duration ?? raw.trackDuration ?? raw.totalDuration,
+    fallbackTrackDuration
+  );
+  const rawCurrentTime = normalizeNonNegativeNumber(
+    raw.currentTime ?? raw.position ?? raw.elapsed ?? raw.progress,
+    0
+  );
+
   return {
     code: String(raw.code ?? ''),
     name: String(raw.name ?? 'Event Group'),
-    tracks: normalizeTracks(raw.tracks),
-    currentIndex:
-      typeof raw.currentIndex === 'number' && Number.isFinite(raw.currentIndex)
-        ? Math.max(0, Math.floor(raw.currentIndex))
-        : 0,
+    tracks,
+    currentIndex,
     isPlaying: Boolean(raw.isPlaying),
+    currentTime: rawDuration > 0 ? Math.min(rawDuration, rawCurrentTime) : rawCurrentTime,
+    duration: rawDuration > 0 ? rawDuration : fallbackTrackDuration,
     repeatMode: normalizeRepeatMode(raw.repeatMode),
     members: parseMemberCount(raw.members),
     maxMembers:
@@ -165,9 +220,17 @@ function normalizeRoomList(payload: unknown): RoomSummary[] {
   });
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+async function requestJsonOnce<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = ROOM_REQUEST_TIMEOUT_MS
+): Promise<T> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), ROOM_REQUEST_TIMEOUT_MS);
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const res = await fetch(`${ROOM_API_BASE}${path}`, {
@@ -210,6 +273,33 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   }
 }
 
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit,
+  options?: { retries?: number; backoffMs?: number; timeoutMs?: number }
+): Promise<T> {
+  const retries = options?.retries ?? 0;
+  const backoffMs = options?.backoffMs ?? 400;
+  const timeoutMs = options?.timeoutMs ?? ROOM_REQUEST_TIMEOUT_MS;
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await requestJsonOnce<T>(path, init, timeoutMs);
+    } catch (err) {
+      lastErr = err;
+      // Do not retry deterministic 4xx client errors
+      if (err instanceof HttpError && err.status >= 400 && err.status < 500) {
+        throw err;
+      }
+      if (attempt < retries) {
+        await sleep(backoffMs * (attempt + 1));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 export async function createRoom(params: {
   name: string;
   password: string;
@@ -231,7 +321,11 @@ export async function createRoom(params: {
 }
 
 export async function listRooms(): Promise<RoomSummary[]> {
-  const data = await requestJson<unknown>('/room/list', { method: 'GET' });
+  const data = await requestJson<unknown>(
+    '/room/list',
+    { method: 'GET' },
+    { retries: 2, backoffMs: 400 }
+  );
   return normalizeRoomList(data);
 }
 
@@ -239,25 +333,65 @@ export async function joinRoom(params: {
   code: string;
   password: string;
   nickname?: string;
+  memberId?: string;
 }): Promise<RoomState> {
   const cleanNickname = params.nickname?.trim() || 'Member';
+  const memberId = params.memberId?.trim() || getOrCreateMemberId();
   const data = await requestJson<unknown>('/room/join', {
     method: 'POST',
     body: JSON.stringify({
       code: params.code.trim(),
       password: params.password.trim(),
       nickname: cleanNickname,
+      memberId,
     }),
   });
   return normalizeRoomState(data);
 }
 
-export async function getRoomState(code: string): Promise<RoomState> {
+export async function getRoomState(code: string, memberId?: string): Promise<RoomState> {
+  const resolvedMemberId = memberId?.trim() || getOrCreateMemberId();
   const data = await requestJson<unknown>(
-    `/room/state?code=${encodeURIComponent(code.trim())}`,
-    { method: 'GET' }
+    `/room/state?code=${encodeURIComponent(code.trim())}&memberId=${encodeURIComponent(resolvedMemberId)}`,
+    { method: 'GET' },
+    { retries: 2, backoffMs: 400, timeoutMs: ROOM_POLL_TIMEOUT_MS }
   );
   return normalizeRoomState(data);
+}
+
+export async function leaveRoomRemote(params: {
+  code: string;
+  memberId?: string;
+  useBeacon?: boolean;
+}): Promise<void> {
+  const code = params.code.trim();
+  if (!code) return;
+  const memberId = params.memberId?.trim() || getOrCreateMemberId();
+  const payload = JSON.stringify({ code, memberId });
+  const url = `${ROOM_API_BASE}/room/leave`;
+
+  if (params.useBeacon && typeof navigator.sendBeacon === 'function') {
+    try {
+      const sent = navigator.sendBeacon(
+        url,
+        new Blob([payload], { type: 'application/json' })
+      );
+      if (sent) return;
+    } catch {
+      // Fall back to keepalive fetch
+    }
+  }
+
+  try {
+    await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+      keepalive: true,
+    });
+  } catch {
+    // Best-effort leave notification
+  }
 }
 
 export async function sendRoomCommand(params: {
@@ -267,6 +401,8 @@ export async function sendRoomCommand(params: {
   tracks?: SerializedRoomTrack[];
   repeatMode?: RepeatMode;
   controlMode?: RoomControlMode;
+  currentTime?: number;
+  duration?: number;
 }): Promise<RoomState> {
   const body: Record<string, unknown> = {
     code: params.code.trim(),
@@ -275,15 +411,21 @@ export async function sendRoomCommand(params: {
   if (params.index !== undefined) body.index = params.index;
   if (params.tracks !== undefined) body.tracks = params.tracks;
   if (params.repeatMode !== undefined) body.repeatMode = params.repeatMode;
+  if (params.currentTime !== undefined) body.currentTime = params.currentTime;
+  if (params.duration !== undefined) body.duration = params.duration;
   if (params.controlMode !== undefined) {
     body.controlMode = params.controlMode;
     body.approvalRequired = params.controlMode === 'approval';
   }
 
-  const data = await requestJson<unknown>('/room/command', {
-    method: 'POST',
-    body: JSON.stringify(body),
-  });
+  const data = await requestJson<unknown>(
+    '/room/command',
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+    { retries: params.action === 'progress' ? 0 : 2, backoffMs: 400 }
+  );
   return normalizeRoomState(data, params.controlMode ?? 'approval');
 }
 
