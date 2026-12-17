@@ -2,7 +2,9 @@ import { useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   Check,
   ChevronDown,
   ChevronUp,
@@ -55,6 +57,7 @@ interface EventMediaPlayerProps {
   roomRole: RoomRole;
   roomState: RoomState | null;
   roomError: string | null;
+  isReconnecting: boolean;
   requestNotice: string | null;
   isSyncingCommand: boolean;
   onBack: () => void;
@@ -69,6 +72,7 @@ interface EventMediaPlayerProps {
   onSeek: (timeSec: number) => void;
   onCycleRepeat: () => void;
   onRemoveTrack: (index: number) => void;
+  onMoveTrack: (fromIndex: number, toIndex: number) => void;
   onApplyPreset: (presetId: Exclude<SoundPresetId, 'custom'>) => void;
   onUpdateSound: (patch: Partial<PlayerSoundSettings>) => void;
   onResetSound: () => void;
@@ -126,6 +130,7 @@ export function EventMediaPlayer({
   roomRole,
   roomState,
   roomError,
+  isReconnecting,
   requestNotice,
   isSyncingCommand,
   onBack,
@@ -140,6 +145,7 @@ export function EventMediaPlayer({
   onSeek,
   onCycleRepeat,
   onRemoveTrack,
+  onMoveTrack,
   onApplyPreset,
   onUpdateSound,
   onResetSound,
@@ -235,6 +241,12 @@ export function EventMediaPlayer({
           <span className="font-mono tabular-nums text-[#C8C2B6]">
             {roomState.members}/{roomState.maxMembers}
           </span>
+          {isReconnecting && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-[#E5C158]/40 bg-[#D4AF37]/15 px-2 py-0.5 text-[10px] font-medium text-[#F4D97B]">
+              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+              <span>Reconnecting...</span>
+            </span>
+          )}
         </div>
 
         {isHost && (
@@ -273,7 +285,7 @@ export function EventMediaPlayer({
             <div className="text-xs font-semibold text-[#F5F3EE]">Member Control Mode</div>
             <p className="text-[11px] text-[#9E988E]">
               {roomState.controlMode === 'approval'
-                ? 'Approval Required: Members send requests for you to approve or decline.'
+                ? 'Approval Required: Play & Pause work anytime. Changing songs requires your approval.'
                 : 'Direct Control: Members can play, pause, and switch tracks immediately.'}
             </p>
           </div>
@@ -350,7 +362,7 @@ export function EventMediaPlayer({
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#121216] px-4 py-2.5 text-xs">
           <span className="text-[#B8B2A6]">
             {roomState.controlMode === 'approval'
-              ? 'Approval Required is active · Tapping a song or control sends a request to the Leader.'
+              ? 'Play & Pause are instant · Changing songs sends a request to the Leader.'
               : 'Direct Control is active · Commands update playback on the Host device immediately.'}
           </span>
           {requestNotice && (
@@ -716,8 +728,8 @@ export function EventMediaPlayer({
               {!isMember && showSoundPanel && renderSoundCustomizationPanel()}
 
               <div className="rounded-3xl border border-[#D4AF37]/30 bg-[#121216] p-4 sm:p-6 space-y-4 shadow-[0_18px_60px_rgba(0,0,0,0.75)]">
-                {/* Seek Bar (Host/Solo) */}
-                {!isMember && (
+                {/* Seek / Live Progress Bar */}
+                {!isMember ? (
                   <div className="space-y-1.5">
                     <input
                       type="range"
@@ -735,6 +747,34 @@ export function EventMediaPlayer({
                       <span>{formatPlayerTime(duration)}</span>
                     </div>
                   </div>
+                ) : (
+                  (() => {
+                    const safeDur = Math.max(0, duration);
+                    const safeElapsed =
+                      safeDur > 0
+                        ? Math.min(safeDur, Math.max(0, currentTime))
+                        : Math.max(0, currentTime);
+                    const remaining = Math.max(0, safeDur - safeElapsed);
+                    const progressPct =
+                      safeDur > 0 ? Math.min(100, Math.max(0, (safeElapsed / safeDur) * 100)) : 0;
+
+                    return (
+                      <div className="space-y-1.5" aria-label="Live track progress">
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-[#C59B27] to-[#E5C158] transition-[width] duration-200 ease-linear"
+                            style={{ width: `${progressPct}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between font-mono text-xs tabular-nums text-[#9E988E]">
+                          <span>{formatPlayerTime(safeElapsed)}</span>
+                          <span>
+                            {safeDur > 0 ? `-${formatPlayerTime(remaining)}` : '--:--'}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()
                 )}
 
                 {/* Main Transport Controls */}
@@ -1029,14 +1069,37 @@ export function EventMediaPlayer({
                       </button>
 
                       {!isMember && (
-                        <button
-                          type="button"
-                          aria-label={`Remove ${trk.name}`}
-                          onClick={() => onRemoveTrack(idx)}
-                          className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#7E786E] hover:bg-red-500/15 hover:text-red-300 transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            aria-label={`Move ${trk.name} up`}
+                            title="Move Up"
+                            onClick={() => onMoveTrack(idx, idx - 1)}
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#9E988E] hover:bg-white/10 hover:text-[#E5C158] disabled:opacity-25 disabled:pointer-events-none transition-colors cursor-pointer"
+                          >
+                            <ArrowUp className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === displayTracks.length - 1}
+                            aria-label={`Move ${trk.name} down`}
+                            title="Move Down"
+                            onClick={() => onMoveTrack(idx, idx + 1)}
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#9E988E] hover:bg-white/10 hover:text-[#E5C158] disabled:opacity-25 disabled:pointer-events-none transition-colors cursor-pointer"
+                          >
+                            <ArrowDown className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${trk.name}`}
+                            title="Remove track"
+                            onClick={() => onRemoveTrack(idx)}
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#7E786E] hover:bg-red-500/15 hover:text-red-300 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       )}
                     </div>
                   );

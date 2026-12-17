@@ -31,8 +31,9 @@ export function GroupRemoteHub({
   const [isCreating, setIsCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
-  // Active Groups List state
+  // Active Groups List state (sticky across refreshes & hiccups)
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
+  const [hasLoadedRoomsOnce, setHasLoadedRoomsOnce] = useState(false);
   const [isLoadingRooms, setIsLoadingRooms] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
 
@@ -43,25 +44,37 @@ export function GroupRemoteHub({
   const [isJoining, setIsJoining] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
 
-  const fetchRooms = useCallback(async () => {
-    setIsLoadingRooms(true);
-    setListError(null);
+  const fetchRooms = useCallback(async (silent = false) => {
+    if (!silent) {
+      setIsLoadingRooms(true);
+    }
     try {
       const data = await listRooms();
       setRooms(data);
+      setHasLoadedRoomsOnce(true);
+      setListError(null);
     } catch (err) {
-      setListError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to fetch active groups. The server may still be waking up.'
-      );
+      // Never clear previously loaded rooms on a single poll/refresh hiccup
+      if (!silent) {
+        setListError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to fetch active groups. The server may still be waking up.'
+        );
+      }
     } finally {
-      setIsLoadingRooms(false);
+      if (!silent) {
+        setIsLoadingRooms(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    void fetchRooms();
+    void fetchRooms(false);
+    const id = window.setInterval(() => {
+      void fetchRooms(true);
+    }, 5000);
+    return () => window.clearInterval(id);
   }, [fetchRooms]);
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
@@ -257,17 +270,17 @@ export function GroupRemoteHub({
 
               <button
                 type="button"
-                onClick={() => void fetchRooms()}
+                onClick={() => void fetchRooms(false)}
                 disabled={isLoadingRooms}
                 aria-label="Refresh active groups"
                 className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-[#D8D3C8] hover:border-[#E5C158]/45 hover:text-[#F4D97B] transition-colors disabled:opacity-50 cursor-pointer shrink-0"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${isLoadingRooms ? 'animate-spin' : ''}`} />
-                <span>Refresh</span>
+                <span>{isLoadingRooms && hasLoadedRoomsOnce ? 'Refreshing' : 'Refresh'}</span>
               </button>
             </div>
 
-            {listError && (
+            {listError && rooms.length === 0 && (
               <div
                 role="alert"
                 className="flex items-start justify-between gap-3 rounded-xl border border-red-500/40 bg-red-950/55 px-3.5 py-3 text-xs text-red-200"
@@ -278,7 +291,7 @@ export function GroupRemoteHub({
                 </div>
                 <button
                   type="button"
-                  onClick={() => void fetchRooms()}
+                  onClick={() => void fetchRooms(false)}
                   className="shrink-0 text-xs font-semibold text-red-100 underline hover:text-white cursor-pointer"
                 >
                   Retry
@@ -286,7 +299,20 @@ export function GroupRemoteHub({
               </div>
             )}
 
-            {isLoadingRooms ? (
+            {listError && rooms.length > 0 && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-[#D4AF37]/30 bg-[#181610] px-3 py-2 text-[11px] text-[#E5C158]">
+                <span>Connection hiccup while refreshing — showing last loaded groups.</span>
+                <button
+                  type="button"
+                  onClick={() => void fetchRooms(false)}
+                  className="shrink-0 font-semibold underline hover:text-[#F4D97B] cursor-pointer"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
+            {isLoadingRooms && !hasLoadedRoomsOnce && rooms.length === 0 ? (
               <div className="space-y-2.5 py-2">
                 {[0, 1, 2].map((skeleton) => (
                   <div
