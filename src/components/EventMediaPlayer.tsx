@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -10,6 +10,8 @@ import {
   ChevronUp,
   Disc3,
   FolderOpen,
+  FolderSync,
+  Headphones,
   Link2,
   Loader2,
   LogOut,
@@ -17,31 +19,57 @@ import {
   Pause,
   Play,
   Plus,
+  Power,
   Radio,
   Repeat,
   Repeat1,
   RotateCcw,
+  Settings,
   Settings2,
   Shuffle,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
+  Video,
   Volume2,
   X,
 } from 'lucide-react';
 import { SOUND_PRESETS, formatPlayerTime } from '../audio/useEventMediaPlayer';
 import type { RoomRole } from '../audio/useEventMediaPlayer';
 import type {
+  AiVibeLevel,
+  AutoDjDurationSec,
+  AutoDjSettings,
+  AutoDjStyle,
+  ClubPumpLevel,
+  GraphicEqBands,
+  ListenLiveStatus,
+  LiveEditMode,
   PlayerSoundSettings,
   PlayerTrack,
   RepeatMode,
   RoomCommandAction,
   RoomRequest,
   RoomState,
+  SavedPlayerSession,
+  SavedSessionTrackRef,
   SoundPresetId,
+  SuperDjMode,
+  SuperDjState,
 } from '../types/audio';
 import { MiniPlayerBar } from './MiniPlayerBar';
+import { PlayerSettingsModal } from './PlayerSettingsModal';
+import { SessionHistoryModal } from './SessionHistoryModal';
+import { SuperDjConsole } from './SuperDjConsole';
+
+export interface PendingSessionRestoreInfo {
+  sessionId: string;
+  sessionName: string;
+  savedTracks: SavedSessionTrackRef[];
+  missingCount: number;
+}
 
 interface EventMediaPlayerProps {
   tracks: PlayerTrack[];
@@ -51,6 +79,9 @@ interface EventMediaPlayerProps {
   duration: number;
   repeatMode: RepeatMode;
   sound: PlayerSoundSettings;
+  autoDj: AutoDjSettings;
+  autoDjStatus: string | null;
+  isMixing: boolean;
   playerError: string | null;
   isLoadingFiles: boolean;
   isFullScreen: boolean;
@@ -60,10 +91,22 @@ interface EventMediaPlayerProps {
   isReconnecting: boolean;
   requestNotice: string | null;
   isSyncingCommand: boolean;
+  // History / Sessions
+  savedSessions: SavedPlayerSession[];
+  activeSessionId: string | null;
+  pendingRestore: PendingSessionRestoreInfo | null;
+  // Member WebRTC Listen Live
+  listenStatus: ListenLiveStatus;
+  listenError: string | null;
+  listenVolume: number;
+  onChangeListenVolume: (volume: number) => void;
+  onToggleListenLive: () => void;
+  // Navigation & File Picking
   onBack: () => void;
   onMinimizeToQueue: () => void;
   onExpandFullScreen: () => void;
   onAddFiles: (files: FileList) => void;
+  onPickFilesNative: (fallbackTrigger: () => void) => void;
   onPickFolder: (fallbackTrigger: () => void) => void;
   onSelectTrack: (index: number) => void;
   onTogglePlay: () => void;
@@ -73,9 +116,39 @@ interface EventMediaPlayerProps {
   onCycleRepeat: () => void;
   onRemoveTrack: (index: number) => void;
   onMoveTrack: (fromIndex: number, toIndex: number) => void;
+  // 5-Band EQ, Auto-DJ & Super DJ
+  superDj: SuperDjState;
+  aiSuperDjInsight: string;
+  activeDeckId: 'A' | 'B';
+  autoNext: boolean;
+  screenStayAwake: boolean;
+  onToggleAutoNext: (nextVal: boolean) => void;
+  onToggleScreenStayAwake: (nextVal: boolean) => void;
   onApplyPreset: (presetId: Exclude<SoundPresetId, 'custom'>) => void;
+  onUpdateEqBand: (band: keyof GraphicEqBands, valueDb: number) => void;
   onUpdateSound: (patch: Partial<PlayerSoundSettings>) => void;
   onResetSound: () => void;
+  onUpdateAutoDj: (patch: Partial<AutoDjSettings>) => void;
+  onMixNextNow: () => void;
+  onToggleSuperDj: (enabled: boolean) => void;
+  onChangeSuperDjMode: (mode: SuperDjMode) => void;
+  onChangeSuperDjCrossfader: (value: number) => void;
+  activeHotCues: [number | null, number | null, number | null, number | null];
+  onChangeSuperDjLiveEdit: (mode: LiveEditMode) => void;
+  onChangeSuperDjAiVibe: (vibe: AiVibeLevel) => void;
+  onChangeSuperDjClubPump: (pump: ClubPumpLevel) => void;
+  onTriggerHotCue: (padIndex: number) => void;
+  onClearHotCue: (padIndex: number) => void;
+  onChangeSuperDjFx: (x: number, y: number) => void;
+  onResetSuperDjFx: () => void;
+  // Session History & YouTube
+  onRestoreSession: (session: SavedPlayerSession) => Promise<void>;
+  onRenameSession: (sessionId: string, nextName: string) => Promise<void>;
+  onDeleteSession: (sessionId: string) => Promise<void>;
+  onClearAllSessions: () => Promise<void>;
+  onRematchPendingFiles: (files: FileList) => void;
+  onDismissPendingRestore: () => void;
+  onOpenYouTube: () => void;
   // Group Remote controls
   onCreateGroupFromPlayer: (name: string, password: string) => Promise<void>;
   onOpenGroupHub: () => void;
@@ -111,10 +184,41 @@ function describeRequest(req: RoomRequest): string {
 const PRESET_ORDER: Exclude<SoundPresetId, 'custom'>[] = [
   'flat',
   'deep-bass',
-  'stage-live',
-  'vocal-clear',
   'club',
+  'vocal-clear',
+  'stage-live',
+  'soft',
 ];
+
+const EQ_BAND_META: {
+  key: keyof GraphicEqBands;
+  freqLabel: string;
+  name: string;
+  subtitle: string;
+  min: number;
+  max: number;
+}[] = [
+  { key: 'subBass60', freqLabel: '60 Hz', name: 'Sub-Bass', subtitle: 'Deep Punch', min: -12, max: 15 },
+  { key: 'bass150', freqLabel: '150 Hz', name: 'Bass', subtitle: 'Warmth', min: -12, max: 15 },
+  { key: 'vocals1k', freqLabel: '1 kHz', name: 'Vocals', subtitle: 'Voice Clarity', min: -12, max: 12 },
+  { key: 'presence4k', freqLabel: '4 kHz', name: 'Presence', subtitle: 'Sharpness', min: -12, max: 12 },
+  { key: 'treble10k', freqLabel: '10 kHz', name: 'Treble', subtitle: 'Air', min: -12, max: 12 },
+];
+
+const AUTO_DJ_STYLES: { id: AutoDjStyle; label: string; hint: string }[] = [
+  { id: 'bass-swap', label: 'Bass-Swap', hint: 'Club mix' },
+  { id: 'echo-wash', label: 'Echo Wash', hint: 'Delay tail' },
+  { id: 'filter-sweep', label: 'Filter Sweep', hint: 'High-pass' },
+  { id: 'crossfade', label: 'Smooth Fade', hint: 'Equal power' },
+];
+
+const AUTO_DJ_DURATIONS: AutoDjDurationSec[] = [4, 6, 8, 12];
+
+function formatSignedDb(db: number): string {
+  const rounded = Math.round(db * 10) / 10;
+  const formatted = Number.isInteger(rounded) ? `${rounded}` : rounded.toFixed(1);
+  return rounded > 0 ? `+${formatted} dB` : `${formatted} dB`;
+}
 
 export function EventMediaPlayer({
   tracks,
@@ -124,6 +228,9 @@ export function EventMediaPlayer({
   duration,
   repeatMode,
   sound,
+  autoDj,
+  autoDjStatus,
+  isMixing,
   playerError,
   isLoadingFiles,
   isFullScreen,
@@ -133,10 +240,19 @@ export function EventMediaPlayer({
   isReconnecting,
   requestNotice,
   isSyncingCommand,
+  savedSessions,
+  activeSessionId,
+  pendingRestore,
+  listenStatus,
+  listenError,
+  listenVolume,
+  onChangeListenVolume,
+  onToggleListenLive,
   onBack,
   onMinimizeToQueue,
   onExpandFullScreen,
   onAddFiles,
+  onPickFilesNative,
   onPickFolder,
   onSelectTrack,
   onTogglePlay,
@@ -147,8 +263,36 @@ export function EventMediaPlayer({
   onRemoveTrack,
   onMoveTrack,
   onApplyPreset,
+  onUpdateEqBand,
   onUpdateSound,
   onResetSound,
+  onUpdateAutoDj,
+  onMixNextNow,
+  superDj,
+  aiSuperDjInsight,
+  activeDeckId,
+  autoNext,
+  screenStayAwake,
+  onToggleAutoNext,
+  onToggleScreenStayAwake,
+  onToggleSuperDj,
+  onChangeSuperDjMode,
+  onChangeSuperDjCrossfader,
+  activeHotCues,
+  onChangeSuperDjLiveEdit,
+  onChangeSuperDjAiVibe,
+  onChangeSuperDjClubPump,
+  onTriggerHotCue,
+  onClearHotCue,
+  onChangeSuperDjFx,
+  onResetSuperDjFx,
+  onRestoreSession,
+  onRenameSession,
+  onDeleteSession,
+  onClearAllSessions,
+  onRematchPendingFiles,
+  onDismissPendingRestore,
+  onOpenYouTube,
   onCreateGroupFromPlayer,
   onOpenGroupHub,
   onLeaveRoom,
@@ -158,9 +302,18 @@ export function EventMediaPlayer({
 }: EventMediaPlayerProps) {
   const multiFileInputRef = useRef<HTMLInputElement>(null);
   const folderFallbackInputRef = useRef<HTMLInputElement>(null);
+  const rematchFileInputRef = useRef<HTMLInputElement>(null);
+  const rematchFolderInputRef = useRef<HTMLInputElement>(null);
 
-  const [showSoundPanel, setShowSoundPanel] = useState(false);
+  const [activeDeckDrawer, setActiveDeckDrawer] = useState<'none' | 'eq' | 'autodj'>('none');
   const [showHostSettings, setShowHostSettings] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [customDurationText, setCustomDurationText] = useState(String(autoDj.durationSec));
+
+  useEffect(() => {
+    setCustomDurationText(String(autoDj.durationSec));
+  }, [autoDj.durationSec]);
 
   // Quick inline "Turn Player into a Group" modal (true fixed full-screen portal)
   const [showCreateGroupModal, setShowCreateGroupModal] = useState(false);
@@ -180,6 +333,10 @@ export function EventMediaPlayer({
   const activeTitle =
     displayTracks[activeIdx]?.name ||
     (displayTracks.length > 0 ? 'Select a track' : 'No audio loaded');
+
+  const triggerFilesFallback = () => {
+    multiFileInputRef.current?.click();
+  };
 
   const triggerFolderFallback = () => {
     folderFallbackInputRef.current?.click();
@@ -226,6 +383,56 @@ export function EventMediaPlayer({
     setShowCreateGroupModal(true);
   };
 
+  // Top-right Down-Arrow Button for Group Remote Members ("Listen on My Device")
+  const renderMemberListenButton = () => {
+    if (!isMember) return null;
+    const isConnecting = listenStatus === 'connecting';
+    const isLive = listenStatus === 'live';
+
+    return (
+      <button
+        type="button"
+        onClick={onToggleListenLive}
+        title={
+          isLive
+            ? 'Stop listening live on this device'
+            : isConnecting
+              ? 'Connecting live audio stream...'
+              : 'Listen on My Device (live stream from Host)'
+        }
+        aria-label={
+          isLive
+            ? 'Stop listening on my device'
+            : isConnecting
+              ? 'Connecting live audio'
+              : 'Listen on my device'
+        }
+        aria-pressed={isLive || isConnecting}
+        className={`inline-flex h-10 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+          isLive
+            ? 'border-[#E5C158] bg-[#D4AF37]/25 text-[#F4D97B] shadow-[0_0_16px_rgba(212,175,55,0.25)]'
+            : isConnecting
+              ? 'border-[#E5C158]/60 bg-[#121216] text-[#E5C158]'
+              : 'border-[#D4AF37]/40 bg-[#121216] text-[#E5C158] hover:border-[#E5C158] hover:bg-[#D4AF37]/15'
+        }`}
+      >
+        {isConnecting ? (
+          <>
+            <Loader2 className="h-4 w-4 animate-spin" />
+            <span className="hidden sm:inline">Connecting...</span>
+          </>
+        ) : isLive ? (
+          <>
+            <ArrowDown className="h-4 w-4" />
+            <span className="hidden sm:inline">Listening live</span>
+          </>
+        ) : (
+          <ArrowDown className="h-4 w-4" />
+        )}
+      </button>
+    );
+  };
+
   const renderGroupHeaderBadge = () =>
     hasGroup &&
     roomState && (
@@ -242,8 +449,8 @@ export function EventMediaPlayer({
             {roomState.members}/{roomState.maxMembers}
           </span>
           {isReconnecting && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-[#E5C158]/40 bg-[#D4AF37]/15 px-2 py-0.5 text-[10px] font-medium text-[#F4D97B]">
-              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#F4D97B]">
+              <Loader2 className="h-3 w-3 animate-spin" />
               <span>Reconnecting...</span>
             </span>
           )}
@@ -279,6 +486,50 @@ export function EventMediaPlayer({
 
   const renderGroupBanners = () => (
     <>
+      {!isMember && pendingRestore && (
+        <div className="rounded-2xl border border-[#E5C158]/45 bg-[#181610] px-4 py-3.5 space-y-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-[#F4D97B]">
+                <FolderSync className="h-4 w-4 text-[#E5C158] shrink-0" />
+                <span className="truncate">
+                  Relink files for “{pendingRestore.sessionName}”
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-[#C8C2B6]">
+                Re-select your audio files or music folder to match the {pendingRestore.savedTracks.length} saved track(s) in exact order. EQ & Auto-DJ settings are already loaded.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onDismissPendingRestore}
+              aria-label="Dismiss restore prompt"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[#9E988E] hover:text-white cursor-pointer shrink-0"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => rematchFileInputRef.current?.click()}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#E5C158]/55 bg-[#D4AF37]/20 px-3.5 py-1.5 text-xs font-semibold text-[#F4D97B] hover:bg-[#D4AF37]/30 cursor-pointer whitespace-nowrap"
+            >
+              <Music className="h-3.5 w-3.5" />
+              <span>Re-select Files</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => rematchFolderInputRef.current?.click()}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-white/15 bg-[#070709] px-3.5 py-1.5 text-xs font-medium text-[#D8D3C8] hover:border-[#E5C158]/50 cursor-pointer whitespace-nowrap"
+            >
+              <FolderOpen className="h-3.5 w-3.5 text-[#E5C158]" />
+              <span>Re-select Folder</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {isHost && roomState && showHostSettings && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#D4AF37]/30 bg-[#121216] px-4 py-3">
           <div>
@@ -359,14 +610,70 @@ export function EventMediaPlayer({
       )}
 
       {isMember && roomState && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#121216] px-4 py-2.5 text-xs">
-          <span className="text-[#B8B2A6]">
-            {roomState.controlMode === 'approval'
-              ? 'Play & Pause are instant · Changing songs sends a request to the Leader.'
-              : 'Direct Control is active · Commands update playback on the Host device immediately.'}
-          </span>
-          {requestNotice && (
-            <span className="font-medium text-[#E5C158]">{requestNotice}</span>
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#121216] px-4 py-2.5 text-xs">
+            <span className="text-[#B8B2A6]">
+              {roomState.controlMode === 'approval'
+                ? 'Play & Pause are instant · Changing songs sends a request to the Leader.'
+                : 'Direct Control is active · Commands update playback on the Host device immediately.'}
+            </span>
+            {requestNotice && (
+              <span className="font-medium text-[#E5C158]">{requestNotice}</span>
+            )}
+          </div>
+
+          {listenStatus === 'live' && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E5C158]/40 bg-[#181610] px-4 py-2.5 text-xs">
+              <div className="flex items-center gap-2 text-[#F4D97B] font-medium">
+                <Headphones className="h-4 w-4 text-[#E5C158] shrink-0" />
+                <span>Listening live on your device</span>
+              </div>
+              <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2">
+                  <Volume2 className="h-3.5 w-3.5 text-[#9E988E]" aria-hidden="true" />
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    value={listenVolume}
+                    onChange={(e) => onChangeListenVolume(Number(e.target.value))}
+                    aria-label="Member live stream volume"
+                    className="studio-slider w-24"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={onToggleListenLive}
+                  className="inline-flex min-h-[30px] items-center rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-[#D8D3C8] hover:border-red-400/40 hover:text-red-200 cursor-pointer whitespace-nowrap"
+                >
+                  Stop listening
+                </button>
+              </div>
+            </div>
+          )}
+
+          {listenStatus === 'connecting' && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[#D4AF37]/30 bg-[#121216] px-4 py-2 text-xs text-[#E5C158]">
+              <span className="inline-flex items-center gap-2">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>Connecting live audio from Host...</span>
+              </span>
+              <button
+                type="button"
+                onClick={onToggleListenLive}
+                className="text-[11px] text-[#B8B2A6] hover:text-white cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
+          {listenError && (
+            <div className="flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-950/35 px-4 py-2.5 text-xs text-amber-200">
+              <AlertCircle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" />
+              <span>{listenError}</span>
+            </div>
           )}
         </div>
       )}
@@ -383,27 +690,54 @@ export function EventMediaPlayer({
     </>
   );
 
+  // 5-Band Graphic Equalizer + Bass Punch + Playback Speed + 6 Presets
   const renderSoundCustomizationPanel = () => (
-    <div className="rounded-2xl border border-[#D4AF37]/25 bg-[#121216]/95 p-4 sm:p-5 space-y-4">
+    <div className="rounded-2xl border border-[#D4AF37]/30 bg-[#121216]/95 p-4 sm:p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs font-semibold text-[#F5F3EE]">
+        <div className="flex items-center gap-2.5">
           <SlidersHorizontal className="h-4 w-4 text-[#E5C158]" />
-          <span>Audio EQ & Effects</span>
+          <span className="text-xs sm:text-sm font-semibold text-[#F5F3EE]">
+            5-Band Graphic Equalizer
+          </span>
+          <span className="text-[11px] font-mono tabular-nums text-[#9E988E]">
+            {sound.eqEnabled
+              ? sound.preset === 'custom'
+                ? 'Custom'
+                : SOUND_PRESETS[sound.preset].label
+              : 'Bypassed'}
+          </span>
         </div>
-        <button
-          type="button"
-          onClick={onResetSound}
-          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1 text-xs text-[#C8C2B6] hover:border-[#E5C158]/45 hover:text-white cursor-pointer"
-        >
-          <RotateCcw className="h-3 w-3" />
-          <span>Reset</span>
-        </button>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onUpdateSound({ eqEnabled: !sound.eqEnabled })}
+            aria-pressed={sound.eqEnabled}
+            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+              sound.eqEnabled
+                ? 'border-[#E5C158]/65 bg-[#D4AF37]/20 text-[#F4D97B]'
+                : 'border-white/15 bg-[#070709] text-[#9E988E] hover:text-white'
+            }`}
+          >
+            <Power className="h-3 w-3" />
+            <span>{sound.eqEnabled ? 'EQ On' : 'Bypass'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onResetSound}
+            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1 text-xs text-[#C8C2B6] hover:border-[#E5C158]/45 hover:text-white cursor-pointer whitespace-nowrap"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>Reset</span>
+          </button>
+        </div>
       </div>
 
-      {/* Sound Presets */}
+      {/* 6 Distinct Presets */}
       <div className="flex flex-wrap items-center gap-1.5">
         {PRESET_ORDER.map((presetId) => {
-          const active = sound.preset === presetId;
+          const active = sound.eqEnabled && sound.preset === presetId;
           return (
             <button
               key={presetId}
@@ -421,69 +755,83 @@ export function EventMediaPlayer({
         })}
       </div>
 
-      {/* 3-Band EQ + Pitch-Preserved Playback Speed */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* 5-Band Graphic EQ Columns */}
+      <div
+        className={`grid grid-cols-2 sm:grid-cols-5 gap-3 transition-opacity ${
+          sound.eqEnabled ? 'opacity-100' : 'opacity-50'
+        }`}
+      >
+        {EQ_BAND_META.map((band) => {
+          const val = sound.bands[band.key];
+          const pct = Math.max(0, Math.min(100, ((val - band.min) / (band.max - band.min)) * 100));
+          return (
+            <div
+              key={band.key}
+              className="rounded-xl border border-white/10 bg-[#070709] p-3 flex flex-col justify-between gap-2.5"
+            >
+              <div className="flex items-start justify-between gap-1">
+                <div>
+                  <div className="font-mono text-[11px] font-semibold text-[#E5C158]">
+                    {band.freqLabel}
+                  </div>
+                  <div className="text-xs font-semibold text-[#F5F3EE] leading-tight">
+                    {band.name}
+                  </div>
+                  <div className="text-[10px] text-[#8C867C]">{band.subtitle}</div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="font-mono text-base sm:text-lg font-bold tabular-nums text-[#F4D97B]">
+                  {formatSignedDb(val)}
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-[#C59B27] to-[#E5C158] transition-all duration-150"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+                <input
+                  type="range"
+                  min={band.min}
+                  max={band.max}
+                  step={0.5}
+                  value={val}
+                  onChange={(e) => onUpdateEqBand(band.key, Number(e.target.value))}
+                  aria-label={`${band.freqLabel} ${band.name} (${band.subtitle})`}
+                  className="studio-slider w-full"
+                />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Bass Punch + Pitch-Preserved Playback Speed */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1 border-t border-white/8">
         <div>
           <div className="flex justify-between text-xs mb-1.5">
-            <span className="text-[#C8C2B6]">Bass Boost (100 Hz)</span>
-            <span className="font-mono tabular-nums text-[#E5C158]">
-              +{sound.bassDb} dB
+            <span className="text-[#C8C2B6]">Bass Punch (75 Hz Shelf)</span>
+            <span className="font-mono tabular-nums font-semibold text-[#E5C158]">
+              +{sound.bassPunchDb.toFixed(1)} dB
             </span>
           </div>
           <input
             type="range"
             min={0}
-            max={15}
-            step={0.5}
-            value={sound.bassDb}
-            onChange={(e) => onUpdateSound({ bassDb: Number(e.target.value) })}
-            aria-label="Bass Boost"
-            className="studio-slider w-full"
-          />
-        </div>
-
-        <div>
-          <div className="flex justify-between text-xs mb-1.5">
-            <span className="text-[#C8C2B6]">Mid / Clarity (1 kHz)</span>
-            <span className="font-mono tabular-nums text-[#E5C158]">
-              {sound.midDb > 0 ? `+${sound.midDb}` : sound.midDb} dB
-            </span>
-          </div>
-          <input
-            type="range"
-            min={-8}
             max={10}
             step={0.5}
-            value={sound.midDb}
-            onChange={(e) => onUpdateSound({ midDb: Number(e.target.value) })}
-            aria-label="Mid Clarity"
+            value={sound.bassPunchDb}
+            onChange={(e) => onUpdateSound({ bassPunchDb: Number(e.target.value) })}
+            aria-label="Bass Punch"
             className="studio-slider w-full"
           />
         </div>
 
         <div>
           <div className="flex justify-between text-xs mb-1.5">
-            <span className="text-[#C8C2B6]">Treble (4.5 kHz)</span>
-            <span className="font-mono tabular-nums text-[#E5C158]">
-              {sound.trebleDb > 0 ? `+${sound.trebleDb}` : sound.trebleDb} dB
-            </span>
-          </div>
-          <input
-            type="range"
-            min={-8}
-            max={12}
-            step={0.5}
-            value={sound.trebleDb}
-            onChange={(e) => onUpdateSound({ trebleDb: Number(e.target.value) })}
-            aria-label="Treble"
-            className="studio-slider w-full"
-          />
-        </div>
-
-        <div>
-          <div className="flex justify-between text-xs mb-1.5">
-            <span className="text-[#C8C2B6]">Playback Speed</span>
-            <span className="font-mono tabular-nums text-[#E5C158]">
+            <span className="text-[#C8C2B6]">Playback Speed (Pitch Preserved)</span>
+            <span className="font-mono tabular-nums font-semibold text-[#E5C158]">
               {sound.speed.toFixed(2)}x
             </span>
           </div>
@@ -502,7 +850,203 @@ export function EventMediaPlayer({
     </div>
   );
 
-  // True Fixed Full-Screen Portal for both Empty Loader, Full-Screen Now Playing, and Queue View
+  // Smart Auto-DJ Dual-Deck Panel
+  const renderAutoDjPanel = () => (
+    <div className="rounded-2xl border border-[#D4AF37]/30 bg-[#121216]/95 p-4 sm:p-5 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5">
+          <Sparkles className="h-4 w-4 text-[#E5C158]" />
+          <div>
+            <div className="text-xs sm:text-sm font-semibold text-[#F5F3EE]">
+              Smart Auto-DJ (Dual-Deck Mixer)
+            </div>
+            <div className="text-[11px] text-[#9E988E]">
+              {autoDjStatus ||
+                'Trims silence, matches loudness, and blends incoming tracks smoothly'}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {autoDj.enabled && (
+            <button
+              type="button"
+              disabled={tracks.length < 2 || isMixing}
+              onClick={onMixNextNow}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#E5C158]/55 bg-[#D4AF37]/15 px-3 py-1 text-xs font-semibold text-[#F4D97B] hover:bg-[#D4AF37]/25 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+            >
+              {isMixing ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>Mixing...</span>
+                </>
+              ) : (
+                <>
+                  <SkipForward className="h-3.5 w-3.5" />
+                  <span>Mix Next Now</span>
+                </>
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onUpdateAutoDj({ enabled: !autoDj.enabled })}
+            aria-pressed={autoDj.enabled}
+            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+              autoDj.enabled
+                ? 'border-[#E5C158]/65 bg-[#D4AF37]/25 text-[#F4D97B]'
+                : 'border-white/15 bg-[#070709] text-[#9E988E] hover:text-white'
+            }`}
+          >
+            <Power className="h-3 w-3" />
+            <span>{autoDj.enabled ? 'Auto-DJ On' : 'Off'}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* 4 Transition Styles */}
+      <div className="space-y-1.5">
+        <div className="text-[11px] font-medium text-[#9E988E]">Transition Style</div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          {AUTO_DJ_STYLES.map((st) => {
+            const active = autoDj.style === st.id;
+            return (
+              <button
+                key={st.id}
+                type="button"
+                onClick={() => onUpdateAutoDj({ style: st.id })}
+                className={`rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
+                  active
+                    ? 'border-[#E5C158]/65 bg-[#D4AF37]/20 text-[#F4D97B]'
+                    : 'border-white/10 bg-[#070709] text-[#B8B2A6] hover:border-white/25 hover:text-[#F5F3EE]'
+                }`}
+              >
+                <div className="text-xs font-semibold">{st.label}</div>
+                <div className="text-[10px] opacity-80">{st.hint}</div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Transition Length (+ Custom 1–30s) + Gentle Tempo Match + Super DJ Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-1.5 border-t border-white/8">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-[#C8C2B6]">Transition Length:</span>
+          <div className="inline-flex flex-wrap items-center rounded-xl border border-white/10 bg-[#070709] p-1 gap-1">
+            {AUTO_DJ_DURATIONS.map((sec) => (
+              <button
+                key={sec}
+                type="button"
+                onClick={() => onUpdateAutoDj({ durationSec: sec })}
+                className={`min-h-[30px] rounded-lg px-2.5 font-mono text-xs tabular-nums transition-colors cursor-pointer ${
+                  autoDj.durationSec === sec
+                    ? 'bg-[#D4AF37]/25 text-[#F4D97B] border border-[#D4AF37]/50'
+                    : 'text-[#9E988E] hover:text-white border border-transparent'
+                }`}
+              >
+                {sec}s
+              </button>
+            ))}
+
+            <label className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#121216] px-2 py-0.5 text-[11px] text-[#B8B2A6] focus-within:border-[#E5C158]/60">
+              <span>Custom</span>
+              <input
+                type="number"
+                min={1}
+                max={30}
+                value={customDurationText}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setCustomDurationText(raw);
+                  const parsed = Number(raw);
+                  if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 30) {
+                    onUpdateAutoDj({ durationSec: Math.round(parsed) });
+                  }
+                }}
+                onBlur={() => {
+                  const parsed = Number(customDurationText);
+                  const clamped = Number.isFinite(parsed)
+                    ? Math.max(1, Math.min(30, Math.round(parsed)))
+                    : autoDj.durationSec;
+                  setCustomDurationText(String(clamped));
+                  onUpdateAutoDj({ durationSec: clamped });
+                }}
+                aria-label="Custom transition duration in seconds"
+                className="w-10 bg-transparent text-center font-mono text-xs tabular-nums text-[#F4D97B] focus:outline-none"
+              />
+              <span className="font-mono text-[11px] text-[#8C867C]">s</span>
+            </label>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onUpdateAutoDj({ tempoMatch: !autoDj.tempoMatch })}
+            aria-pressed={autoDj.tempoMatch}
+            className={`inline-flex min-h-[36px] items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              autoDj.tempoMatch
+                ? 'border-[#E5C158]/55 bg-[#D4AF37]/18 text-[#F4D97B]'
+                : 'border-white/10 bg-[#070709] text-[#9E988E] hover:text-white'
+            }`}
+          >
+            <span>Gentle Tempo Match (±6%)</span>
+            <span className="font-mono text-[11px] uppercase">
+              {autoDj.tempoMatch ? 'On' : 'Off'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const nextEnabled = !(autoDj.enabled && superDj.enabled);
+              if (nextEnabled && !autoDj.enabled) {
+                onUpdateAutoDj({ enabled: true });
+              }
+              onToggleSuperDj(nextEnabled);
+            }}
+            aria-pressed={autoDj.enabled && superDj.enabled}
+            className={`inline-flex min-h-[36px] items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+              autoDj.enabled && superDj.enabled
+                ? 'border-[#E5C158] bg-[#D4AF37]/25 text-[#F4D97B] shadow-[0_0_16px_rgba(229,193,88,0.2)]'
+                : 'border-white/12 bg-[#070709] text-[#B8B2A6] hover:border-[#D4AF37]/45 hover:text-[#F5F3EE]'
+            }`}
+          >
+            <Disc3 className="h-3.5 w-3.5 text-[#E5C158]" />
+            <span>Super DJ</span>
+            <span className="font-mono text-[11px] uppercase">
+              {autoDj.enabled && superDj.enabled ? 'On' : 'Off'}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {/* Super DJ Console — Hidden & Inactive unless Auto-DJ & Super DJ are both ON */}
+      {autoDj.enabled && superDj.enabled && (
+        <SuperDjConsole
+          superDj={superDj}
+          isPlaying={activePlaying}
+          activeDeckId={activeDeckId}
+          activeTrackName={activeTitle}
+          aiInsight={aiSuperDjInsight}
+          activeHotCues={activeHotCues}
+          onChangeMode={onChangeSuperDjMode}
+          onChangeCrossfader={onChangeSuperDjCrossfader}
+          onChangeLiveEdit={onChangeSuperDjLiveEdit}
+          onChangeAiVibe={onChangeSuperDjAiVibe}
+          onChangeClubPump={onChangeSuperDjClubPump}
+          onTriggerHotCue={onTriggerHotCue}
+          onClearHotCue={onClearHotCue}
+          onChangeFx={onChangeSuperDjFx}
+          onResetFx={onResetSuperDjFx}
+        />
+      )}
+    </div>
+  );
+
+  // True Fixed Full-Screen Portal for Empty Loader, Full-Screen Now Playing, and Queue View
   return createPortal(
     <>
       {/* Hidden Multi-File Input */}
@@ -535,6 +1079,34 @@ export function EventMediaPlayer({
         }}
       />
 
+      {/* Hidden Re-match Inputs for Saved Session Restore */}
+      <input
+        ref={rematchFileInputRef}
+        type="file"
+        multiple
+        accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac,.webm,.opus"
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            onRematchPendingFiles(e.target.files);
+          }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={rematchFolderInputRef}
+        type="file"
+        multiple
+        {...({ webkitdirectory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            onRematchPendingFiles(e.target.files);
+          }
+          e.target.value = '';
+        }}
+      />
+
       {!isMember && tracks.length === 0 ? (
         /* Source Picker Empty State (Full-Screen Overlay) */
         <div className="fixed inset-0 z-50 overflow-y-auto bg-[#070709]/96 backdrop-blur-2xl flex items-start sm:items-center justify-center p-4">
@@ -559,19 +1131,40 @@ export function EventMediaPlayer({
                 </div>
               </div>
 
-              {!hasGroup ? (
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={openQuickGroupDialog}
-                  title="Create or join a Group Remote room"
-                  aria-label="Start Group Remote"
-                  className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-[#D4AF37]/40 bg-[#070709] text-[#E5C158] hover:border-[#E5C158] hover:bg-[#D4AF37]/15 transition-all cursor-pointer"
+                  onClick={() => setShowSettingsModal(true)}
+                  title="Player Settings & History"
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/15 bg-[#070709] px-3 py-1.5 text-xs font-medium text-[#D8D3C8] hover:border-[#E5C158]/50 hover:text-[#F4D97B] transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  <Link2 className="h-4 w-4" />
+                  <Settings className="h-3.5 w-3.5 text-[#E5C158]" />
+                  <span>Settings</span>
                 </button>
-              ) : (
-                renderGroupHeaderBadge()
-              )}
+
+                <button
+                  type="button"
+                  onClick={onOpenYouTube}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/15 bg-[#070709] px-3 py-1.5 text-xs font-medium text-[#D8D3C8] hover:border-[#E5C158]/50 hover:text-[#F4D97B] transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Video className="h-3.5 w-3.5 text-[#E5C158]" />
+                  <span>YouTube</span>
+                </button>
+
+                {!hasGroup ? (
+                  <button
+                    type="button"
+                    onClick={openQuickGroupDialog}
+                    title="Create or join a Group Remote room"
+                    aria-label="Start Group Remote"
+                    className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-[#D4AF37]/40 bg-[#070709] text-[#E5C158] hover:border-[#E5C158] hover:bg-[#D4AF37]/15 transition-all cursor-pointer"
+                  >
+                    <Link2 className="h-4 w-4" />
+                  </button>
+                ) : (
+                  renderGroupHeaderBadge()
+                )}
+              </div>
             </div>
 
             {renderGroupBanners()}
@@ -580,7 +1173,7 @@ export function EventMediaPlayer({
               <button
                 type="button"
                 disabled={isLoadingFiles}
-                onClick={() => multiFileInputRef.current?.click()}
+                onClick={() => onPickFilesNative(triggerFilesFallback)}
                 className="group flex flex-col items-center justify-center gap-3 rounded-2xl border border-[#D4AF37]/35 bg-[#070709] p-7 text-center hover:border-[#E5C158] hover:bg-[#D4AF37]/10 transition-all cursor-pointer min-h-[164px]"
               >
                 <span className="inline-flex h-12 w-12 items-center justify-center rounded-full border border-[#D4AF37]/40 bg-[#D4AF37]/15 text-[#E5C158] group-hover:scale-105 transition-transform">
@@ -645,11 +1238,34 @@ export function EventMediaPlayer({
                   </div>
                 </div>
 
-                {/* Top-Right Controls: Link + Minimize when NO group; ONLY Minimize (+ Group Badge/Settings) when group IS active */}
+                {/* Top-Right Controls */}
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={onOpenYouTube}
+                    title="Open independent YouTube window"
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/15 bg-[#121216] px-3 py-1.5 text-xs font-medium text-[#D8D3C8] hover:border-[#E5C158]/50 hover:text-[#F4D97B] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Video className="h-3.5 w-3.5 text-[#E5C158]" />
+                    <span className="hidden sm:inline">YouTube</span>
+                  </button>
+
+                  {!isMember && (
+                    <button
+                      type="button"
+                      onClick={() => setShowSettingsModal(true)}
+                      title="Player Settings & History"
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/15 bg-[#121216] px-3 py-1.5 text-xs font-medium text-[#D8D3C8] hover:border-[#E5C158]/50 hover:text-[#F4D97B] transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Settings className="h-3.5 w-3.5 text-[#E5C158]" />
+                      <span className="hidden sm:inline">Settings</span>
+                    </button>
+                  )}
+
                   {hasGroup ? (
                     <>
                       {renderGroupHeaderBadge()}
+                      {renderMemberListenButton()}
                       <button
                         type="button"
                         onClick={onMinimizeToQueue}
@@ -716,16 +1332,23 @@ export function EventMediaPlayer({
                     ? activePlaying
                       ? 'Playing live on Host device'
                       : 'Paused on Host device'
-                    : sound.preset !== 'flat'
-                      ? `EQ Preset: ${sound.preset === 'custom' ? 'Custom' : SOUND_PRESETS[sound.preset].label} · ${sound.speed.toFixed(2)}x`
-                      : `Studio.2.O Event Deck · ${sound.speed.toFixed(2)}x`}
+                    : [
+                        sound.eqEnabled && sound.preset !== 'flat'
+                          ? `EQ: ${sound.preset === 'custom' ? 'Custom' : SOUND_PRESETS[sound.preset].label}`
+                          : 'Studio.2.O Event Deck',
+                        `${sound.speed.toFixed(2)}x`,
+                        autoDj.enabled ? (isMixing ? 'Auto-DJ Mixing' : 'Auto-DJ Ready') : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
                 </p>
               </div>
             </div>
 
-            {/* Bottom Controls + Expandable EQ/Effects */}
+            {/* Bottom Controls + Expandable 5-Band EQ / Auto-DJ Panels */}
             <div className="space-y-4">
-              {!isMember && showSoundPanel && renderSoundCustomizationPanel()}
+              {!isMember && activeDeckDrawer === 'eq' && renderSoundCustomizationPanel()}
+              {!isMember && activeDeckDrawer === 'autodj' && renderAutoDjPanel()}
 
               <div className="rounded-3xl border border-[#D4AF37]/30 bg-[#121216] p-4 sm:p-6 space-y-4 shadow-[0_18px_60px_rgba(0,0,0,0.75)]">
                 {/* Seek / Live Progress Bar */}
@@ -874,15 +1497,33 @@ export function EventMediaPlayer({
                     </button>
                   </div>
 
-                  {/* Right: EQ Button + Volume Slider */}
+                  {/* Right: Auto-DJ + EQ Buttons + Volume Slider */}
                   {!isMember ? (
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => setShowSoundPanel((v) => !v)}
-                        aria-expanded={showSoundPanel}
+                        onClick={() =>
+                          setActiveDeckDrawer((prev) => (prev === 'autodj' ? 'none' : 'autodj'))
+                        }
+                        aria-expanded={activeDeckDrawer === 'autodj'}
                         className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                          showSoundPanel
+                          activeDeckDrawer === 'autodj' || autoDj.enabled
+                            ? 'border-[#E5C158]/60 bg-[#D4AF37]/20 text-[#F4D97B]'
+                            : 'border-white/10 bg-[#070709] text-[#C8C2B6] hover:border-[#D4AF37]/45'
+                        }`}
+                      >
+                        <Sparkles className="h-3.5 w-3.5 text-[#E5C158]" />
+                        <span>Auto-DJ</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActiveDeckDrawer((prev) => (prev === 'eq' ? 'none' : 'eq'))
+                        }
+                        aria-expanded={activeDeckDrawer === 'eq'}
+                        className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                          activeDeckDrawer === 'eq'
                             ? 'border-[#E5C158]/60 bg-[#D4AF37]/20 text-[#F4D97B]'
                             : 'border-white/10 bg-[#070709] text-[#C8C2B6] hover:border-[#D4AF37]/45'
                         }`}
@@ -891,7 +1532,7 @@ export function EventMediaPlayer({
                         <span>EQ</span>
                       </button>
 
-                      <div className="hidden sm:flex items-center gap-2">
+                      <div className="hidden md:flex items-center gap-2 pl-1">
                         <Volume2 className="h-4 w-4 text-[#9E988E]" aria-hidden="true" />
                         <input
                           type="range"
@@ -901,7 +1542,7 @@ export function EventMediaPlayer({
                           value={sound.volume}
                           onChange={(e) => onUpdateSound({ volume: Number(e.target.value) })}
                           aria-label="Master Volume"
-                          className="studio-slider w-24"
+                          className="studio-slider w-20"
                         />
                       </div>
                     </div>
@@ -916,9 +1557,9 @@ export function EventMediaPlayer({
                   )}
                 </div>
 
-                {/* Mobile Volume Row */}
+                {/* Mobile/Tablet Volume Row */}
                 {!isMember && (
-                  <div className="flex sm:hidden items-center gap-2 pt-1 border-t border-white/8">
+                  <div className="flex md:hidden items-center gap-2 pt-1 border-t border-white/8">
                     <Volume2 className="h-4 w-4 text-[#9E988E] shrink-0" aria-hidden="true" />
                     <input
                       type="range"
@@ -969,8 +1610,8 @@ export function EventMediaPlayer({
                   <>
                     <button
                       type="button"
-                      onClick={() => multiFileInputRef.current?.click()}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/15 bg-[#121216] px-3 py-1.5 text-xs font-medium text-[#D8D3C8] hover:border-[#E5C158]/45 hover:text-[#F4D97B] transition-colors cursor-pointer"
+                      onClick={() => onPickFilesNative(triggerFilesFallback)}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/15 bg-[#121216] px-3 py-1.5 text-xs font-medium text-[#D8D3C8] hover:border-[#E5C158]/45 hover:text-[#F4D97B] transition-colors cursor-pointer whitespace-nowrap"
                     >
                       <Plus className="h-3.5 w-3.5 text-[#E5C158]" />
                       <span>Add Files</span>
@@ -978,16 +1619,38 @@ export function EventMediaPlayer({
                     <button
                       type="button"
                       onClick={() => onPickFolder(triggerFolderFallback)}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/15 bg-[#121216] px-3 py-1.5 text-xs font-medium text-[#D8D3C8] hover:border-[#E5C158]/45 hover:text-[#F4D97B] transition-colors cursor-pointer"
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/15 bg-[#121216] px-3 py-1.5 text-xs font-medium text-[#D8D3C8] hover:border-[#E5C158]/45 hover:text-[#F4D97B] transition-colors cursor-pointer whitespace-nowrap"
                     >
                       <FolderOpen className="h-3.5 w-3.5 text-[#E5C158]" />
                       <span>Add Folder</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowSettingsModal(true)}
+                      title="Player Settings & History"
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/15 bg-[#121216] px-3 py-1.5 text-xs font-medium text-[#D8D3C8] hover:border-[#E5C158]/45 hover:text-[#F4D97B] transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Settings className="h-3.5 w-3.5 text-[#E5C158]" />
+                      <span>Settings</span>
+                    </button>
                   </>
                 )}
 
+                <button
+                  type="button"
+                  onClick={onOpenYouTube}
+                  title="Open independent YouTube window"
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/15 bg-[#121216] px-3 py-1.5 text-xs font-medium text-[#D8D3C8] hover:border-[#E5C158]/45 hover:text-[#F4D97B] transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Video className="h-3.5 w-3.5 text-[#E5C158]" />
+                  <span className="hidden sm:inline">YouTube</span>
+                </button>
+
                 {hasGroup ? (
-                  renderGroupHeaderBadge()
+                  <>
+                    {renderGroupHeaderBadge()}
+                    {renderMemberListenButton()}
+                  </>
                 ) : (
                   <button
                     type="button"
@@ -1137,6 +1800,35 @@ export function EventMediaPlayer({
           />
         </div>
       )}
+
+      {/* Player Settings Modal (History, Auto-Next, Screen Stay Awake & Saved Defaults) */}
+      <PlayerSettingsModal
+        isOpen={showSettingsModal}
+        savedSessionCount={savedSessions.length}
+        autoNext={autoNext}
+        screenStayAwake={screenStayAwake}
+        sound={sound}
+        autoDj={autoDj}
+        onClose={() => setShowSettingsModal(false)}
+        onOpenHistory={() => setShowHistoryModal(true)}
+        onToggleAutoNext={onToggleAutoNext}
+        onToggleScreenStayAwake={onToggleScreenStayAwake}
+        onUpdateSound={onUpdateSound}
+        onUpdateAutoDj={onUpdateAutoDj}
+        onResetSound={onResetSound}
+      />
+
+      {/* Session History Modal */}
+      <SessionHistoryModal
+        isOpen={showHistoryModal}
+        sessions={savedSessions}
+        activeSessionId={activeSessionId}
+        onClose={() => setShowHistoryModal(false)}
+        onRestoreSession={onRestoreSession}
+        onRenameSession={onRenameSession}
+        onDeleteSession={onDeleteSession}
+        onClearAllSessions={onClearAllSessions}
+      />
 
       {/* True Fixed Full-Screen Portal Modal: Turn Player into a Group */}
       {showCreateGroupModal &&

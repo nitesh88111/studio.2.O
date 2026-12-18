@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
+  Clock,
   Combine,
   Info,
   Layers,
@@ -10,6 +11,7 @@ import {
   Play,
   RefreshCw,
   Scissors,
+  Settings,
   Sliders,
   Upload,
 } from 'lucide-react';
@@ -31,6 +33,7 @@ interface HomeSectionProps {
   linkError: string | null;
   demoNotice: string | null;
   focusLinkTrigger: number;
+  savedSessionCount: number;
   onFileSelected: (file: File) => void;
   onImportLink: (url: string) => void;
   onClearLinkError: () => void;
@@ -38,6 +41,8 @@ interface HomeSectionProps {
   onSeek: (time: number) => void;
   onOpenMediaPlayer: () => void;
   onOpenGroupHub: () => void;
+  onOpenHistory: () => void;
+  onOpenSettings: () => void;
 }
 
 export function HomeSection({
@@ -51,6 +56,7 @@ export function HomeSection({
   linkError,
   demoNotice,
   focusLinkTrigger,
+  savedSessionCount,
   onFileSelected,
   onImportLink,
   onClearLinkError,
@@ -58,6 +64,8 @@ export function HomeSection({
   onSeek,
   onOpenMediaPlayer,
   onOpenGroupHub,
+  onOpenHistory,
+  onOpenSettings,
 }: HomeSectionProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const linkInputRef = useRef<HTMLInputElement>(null);
@@ -294,6 +302,31 @@ export function HomeSection({
                 </div>
               </div>
 
+              <div className="inline-flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={onOpenHistory}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#D4AF37]/30 bg-[#121216]/90 px-3.5 py-1.5 text-xs font-medium text-[#D8D3C8] hover:border-[#E5C158] hover:text-[#F4D97B] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Clock className="h-3.5 w-3.5 text-[#E5C158]" />
+                  <span>History</span>
+                  {savedSessionCount > 0 && (
+                    <span className="font-mono text-[11px] tabular-nums text-[#E5C158]">
+                      ({savedSessionCount})
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#D4AF37]/30 bg-[#121216]/90 px-3.5 py-1.5 text-xs font-medium text-[#D8D3C8] hover:border-[#E5C158] hover:text-[#F4D97B] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Settings className="h-3.5 w-3.5 text-[#E5C158]" />
+                  <span>Settings</span>
+                </button>
+              </div>
+
               <p className="text-xs text-[#9E988E]">
                 Drag and drop an audio file here, or click above · Maximum file size: 50 MB
               </p>
@@ -334,9 +367,32 @@ export function HomeSection({
             <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
+                onClick={onOpenHistory}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3.5 py-2 text-sm font-medium text-[#D8D3C8] hover:border-[#D4AF37]/45 hover:text-[#F4D97B] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Clock className="h-4 w-4 text-[#E5C158]" />
+                <span>History</span>
+                {savedSessionCount > 0 && (
+                  <span className="font-mono text-xs tabular-nums text-[#E5C158]">
+                    ({savedSessionCount})
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3.5 py-2 text-sm font-medium text-[#D8D3C8] hover:border-[#D4AF37]/45 hover:text-[#F4D97B] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Settings className="h-4 w-4 text-[#E5C158]" />
+                <span>Settings</span>
+              </button>
+
+              <button
+                type="button"
                 disabled={isBusy}
                 onClick={() => setShowLoadedLinkBox((v) => !v)}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-white/15 bg-white/5 px-4 py-2 text-sm font-medium text-[#D8D3C8] hover:border-[#D4AF37]/45 hover:text-[#F4D97B] transition-colors disabled:opacity-50 cursor-pointer"
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-white/15 bg-white/5 px-4 py-2 text-sm font-medium text-[#D8D3C8] hover:border-[#D4AF37]/45 hover:text-[#F4D97B] transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Link2 className="h-4 w-4 text-[#E5C158]" />
                 <span>Import from Link</span>
@@ -346,7 +402,7 @@ export function HomeSection({
                 type="button"
                 disabled={isBusy}
                 onClick={triggerPicker}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#D4AF37]/40 bg-[#D4AF37]/15 px-4 py-2 text-sm font-medium text-[#F4D97B] hover:bg-[#D4AF37]/25 transition-colors disabled:opacity-50 cursor-pointer"
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#D4AF37]/40 bg-[#D4AF37]/15 px-4 py-2 text-sm font-medium text-[#F4D97B] hover:bg-[#D4AF37]/25 transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
               >
                 {isDecoding ? (
                   <>

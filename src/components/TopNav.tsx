@@ -1,13 +1,15 @@
 import { useState } from 'react';
-import { Download, Menu, Upload, X } from 'lucide-react';
+import { Download, Menu, Upload, Video, X } from 'lucide-react';
 import type { ToolSection } from '../types/audio';
 
 interface TopNavProps {
   activeSection: ToolSection;
   hasAudio: boolean;
+  isYouTubeOpen?: boolean;
   onSelectSection: (section: ToolSection) => void;
   onContactClick: () => void;
   onPrimaryAction: () => void;
+  onOpenYouTube: () => void;
 }
 
 const NAV_TOOLS: { id: ToolSection; label: string }[] = [
@@ -21,9 +23,11 @@ const NAV_TOOLS: { id: ToolSection; label: string }[] = [
 export function TopNav({
   activeSection,
   hasAudio,
+  isYouTubeOpen = false,
   onSelectSection,
   onContactClick,
   onPrimaryAction,
+  onOpenYouTube,
 }: TopNavProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
@@ -91,8 +95,23 @@ export function TopNav({
           </button>
         </nav>
 
-        {/* Zone 3: Single Primary Action + Mobile Trigger */}
+        {/* Zone 3: YouTube Trigger + Single Primary Action + Mobile Trigger */}
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenYouTube}
+            aria-pressed={isYouTubeOpen}
+            title="Open independent YouTube window"
+            className={`hidden sm:inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer min-h-[40px] focus-visible:outline-2 focus-visible:outline-[#D4AF37] ${
+              isYouTubeOpen
+                ? 'border-[#E5C158]/65 bg-[#D4AF37]/20 text-[#F4D97B]'
+                : 'border-white/15 bg-[#121216]/90 text-[#D8D3C8] hover:border-[#D4AF37]/50 hover:text-[#F4D97B]'
+            }`}
+          >
+            <Video className="h-3.5 w-3.5 text-[#E5C158]" />
+            <span>YouTube</span>
+          </button>
+
           <button
             type="button"
             onClick={onPrimaryAction}
@@ -149,6 +168,21 @@ export function TopNav({
               className="min-h-[44px] rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm font-medium text-[#C8C2B6] hover:text-white whitespace-nowrap"
             >
               Contact
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileOpen(false);
+                onOpenYouTube();
+              }}
+              className={`min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-sm font-medium whitespace-nowrap ${
+                isYouTubeOpen
+                  ? 'border-[#D4AF37]/60 bg-[#D4AF37]/20 text-[#F4D97B]'
+                  : 'border-white/10 bg-white/5 text-[#E5C158] hover:text-white'
+              }`}
+            >
+              <Video className="h-3.5 w-3.5" />
+              <span>YouTube</span>
             </button>
           </div>
         </div>

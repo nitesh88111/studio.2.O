@@ -19,7 +19,10 @@ import { JoinerSection, makeMainJoinClip } from './components/JoinerSection';
 import { MiniPlayerBar } from './components/MiniPlayerBar';
 import { MoreSection } from './components/MoreSection';
 import { OverlaySection } from './components/OverlaySection';
+import { PlayerSettingsModal } from './components/PlayerSettingsModal';
+import { SessionHistoryModal } from './components/SessionHistoryModal';
 import { TopNav } from './components/TopNav';
+import { YouTubeMiniWindow } from './components/YouTubeMiniWindow';
 import { BRAND_CONFIG } from './config/brand';
 import type {
   CutterParams,
@@ -185,6 +188,9 @@ export default function App() {
   const [showIntro, setShowIntro] = useState(true);
   const [studioMode, setStudioMode] = useState<'editor' | 'player' | 'group-hub'>('editor');
   const [isPlayerFullScreen, setIsPlayerFullScreen] = useState(true);
+  const [isYouTubeOpen, setIsYouTubeOpen] = useState(false);
+  const [showHomeSettings, setShowHomeSettings] = useState(false);
+  const [showHomeHistory, setShowHomeHistory] = useState(false);
   const [activeSection, setActiveSection] = useState<ToolSection>('home');
   const [slideDirection, setSlideDirection] = useState<1 | -1>(1);
   const mediaPlayer = useEventMediaPlayer();
@@ -827,7 +833,92 @@ export default function App() {
     el?.scrollIntoView({ behavior: 'smooth' });
   }, []);
 
-  // Keyboard shortcuts (Space = Play/Pause, Ctrl/Cmd+Z = Undo/Redo, Alt+Arrows = Section navigation)
+  // Global capture-phase playback shortcuts (works everywhere regardless of focused button or active view)
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+          return;
+        }
+        if (tag === 'INPUT') {
+          const inputType = ((target as HTMLInputElement).type || 'text').toLowerCase();
+          if (
+            inputType !== 'range' &&
+            inputType !== 'button' &&
+            inputType !== 'submit' &&
+            inputType !== 'reset' &&
+            inputType !== 'checkbox' &&
+            inputType !== 'radio' &&
+            inputType !== 'file'
+          ) {
+            return;
+          }
+        }
+      }
+
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+
+      const playerHasActivity =
+        mediaPlayer.tracks.length > 0 || mediaPlayer.roomRole !== 'none';
+
+      if (e.code === 'Space') {
+        if (playerHasActivity || studioMode === 'player') {
+          e.preventDefault();
+          e.stopPropagation();
+          if (mediaPlayer.roomRole === 'member' && mediaPlayer.roomState) {
+            void mediaPlayer.triggerMemberAction(
+              mediaPlayer.roomState.isPlaying ? 'pause' : 'play',
+              { index: mediaPlayer.roomState.currentIndex }
+            );
+          } else if (mediaPlayer.tracks.length > 0) {
+            stopPlayback(false);
+            void mediaPlayer.togglePlayPause();
+          }
+          return;
+        }
+        if (studioMode === 'editor' && activeBuffer && !exportTarget) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleTogglePlay();
+        }
+        return;
+      }
+
+      if (e.code === 'ArrowRight') {
+        if (playerHasActivity) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (mediaPlayer.roomRole === 'member') {
+            void mediaPlayer.triggerMemberAction('next');
+          } else {
+            stopPlayback(false);
+            void mediaPlayer.playNext(false);
+          }
+        }
+        return;
+      }
+
+      if (e.code === 'ArrowLeft') {
+        if (playerHasActivity) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (mediaPlayer.roomRole === 'member') {
+            void mediaPlayer.triggerMemberAction('prev');
+          } else {
+            stopPlayback(false);
+            void mediaPlayer.playPrev(true);
+          }
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onGlobalKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', onGlobalKeyDown, { capture: true });
+  }, [activeBuffer, exportTarget, handleTogglePlay, mediaPlayer, stopPlayback, studioMode]);
+
+  // Editor keyboard shortcuts (Ctrl/Cmd+Z = Undo/Redo, Alt+Arrows = Section navigation)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (studioMode !== 'editor') return;
@@ -854,10 +945,7 @@ export default function App() {
         return;
       }
 
-      if (e.code === 'Space' && activeBuffer && !exportTarget) {
-        e.preventDefault();
-        handleTogglePlay();
-      } else if (e.altKey && e.key === 'ArrowRight') {
+      if (e.altKey && e.key === 'ArrowRight') {
         const idx = SECTION_ORDER.indexOf(activeSection);
         if (idx < SECTION_ORDER.length - 1) navigateToSection(SECTION_ORDER[idx + 1]);
       } else if (e.altKey && e.key === 'ArrowLeft') {
@@ -867,7 +955,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeBuffer, activeSection, exportTarget, handleRedo, handleTogglePlay, handleUndo, navigateToSection, studioMode]);
+  }, [activeBuffer, activeSection, exportTarget, handleRedo, handleUndo, navigateToSection, studioMode]);
 
   // Swipe-based horizontal navigation (yields when interacting with waveform/controls)
   const onWorkspacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -939,8 +1027,10 @@ export default function App() {
       <TopNav
         activeSection={activeSection}
         hasAudio={Boolean(activeBuffer)}
+        isYouTubeOpen={isYouTubeOpen}
         onSelectSection={navigateToSection}
         onContactClick={handleScrollToContact}
+        onOpenYouTube={() => setIsYouTubeOpen((prev) => !prev)}
         onPrimaryAction={() => {
           if (activeBuffer) {
             const custom = getExportBufferRef.current?.();
@@ -970,6 +1060,9 @@ export default function App() {
             duration={mediaPlayer.duration}
             repeatMode={mediaPlayer.repeatMode}
             sound={mediaPlayer.sound}
+            autoDj={mediaPlayer.autoDj}
+            autoDjStatus={mediaPlayer.autoDjStatus}
+            isMixing={mediaPlayer.isMixing}
             playerError={mediaPlayer.playerError}
             isLoadingFiles={mediaPlayer.isLoadingFiles}
             isFullScreen={isPlayerFullScreen}
@@ -979,12 +1072,25 @@ export default function App() {
             isReconnecting={mediaPlayer.isReconnecting}
             requestNotice={mediaPlayer.requestNotice}
             isSyncingCommand={mediaPlayer.isSyncingCommand}
+            savedSessions={mediaPlayer.savedSessions}
+            activeSessionId={mediaPlayer.activeSessionId}
+            pendingRestore={mediaPlayer.pendingRestore}
+            listenStatus={mediaPlayer.listenStatus}
+            listenError={mediaPlayer.listenError}
+            listenVolume={mediaPlayer.listenVolume}
+            onChangeListenVolume={mediaPlayer.setListenVolume}
+            onToggleListenLive={() => void mediaPlayer.toggleListenLive()}
             onBack={() => setStudioMode('editor')}
             onMinimizeToQueue={() => setIsPlayerFullScreen(false)}
             onExpandFullScreen={() => setIsPlayerFullScreen(true)}
             onAddFiles={(files) => {
               const added = mediaPlayer.addAudioFiles(files);
               if (added) setIsPlayerFullScreen(true);
+            }}
+            onPickFilesNative={(fallback) => {
+              void mediaPlayer.pickAudioFilesNative(fallback).then((added) => {
+                if (added) setIsPlayerFullScreen(true);
+              });
             }}
             onPickFolder={(fallback) => {
               void mediaPlayer.pickAudioFolder(fallback).then((added) => {
@@ -993,7 +1099,7 @@ export default function App() {
             }}
             onSelectTrack={(idx) => {
               stopPlayback(false);
-              void mediaPlayer.loadAndPlayTrack(idx, true, true);
+              void mediaPlayer.selectTrackFromQueue(idx);
               setIsPlayerFullScreen(true);
             }}
             onTogglePlay={() => {
@@ -1012,9 +1118,44 @@ export default function App() {
             onCycleRepeat={mediaPlayer.cycleRepeatMode}
             onRemoveTrack={mediaPlayer.removeTrackAt}
             onMoveTrack={mediaPlayer.moveTrack}
+            superDj={mediaPlayer.superDj}
+            aiSuperDjInsight={mediaPlayer.aiSuperDjInsight}
+            activeDeckId={mediaPlayer.activeDeckId}
+            autoNext={mediaPlayer.autoNext}
+            screenStayAwake={mediaPlayer.screenStayAwake}
+            onToggleAutoNext={mediaPlayer.setAutoNext}
+            onToggleScreenStayAwake={mediaPlayer.setScreenStayAwake}
             onApplyPreset={mediaPlayer.applySoundPreset}
+            onUpdateEqBand={mediaPlayer.updateEqBand}
             onUpdateSound={mediaPlayer.updateSoundSettings}
             onResetSound={mediaPlayer.resetSoundSettings}
+            onUpdateAutoDj={mediaPlayer.updateAutoDjSettings}
+            onMixNextNow={() => void mediaPlayer.mixNextNow()}
+            onToggleSuperDj={mediaPlayer.toggleSuperDj}
+            onChangeSuperDjMode={mediaPlayer.setSuperDjMode}
+            onChangeSuperDjCrossfader={mediaPlayer.setSuperDjCrossfader}
+            activeHotCues={mediaPlayer.activeHotCues}
+            onChangeSuperDjLiveEdit={mediaPlayer.setSuperDjLiveEdit}
+            onChangeSuperDjAiVibe={mediaPlayer.setSuperDjAiVibe}
+            onChangeSuperDjClubPump={mediaPlayer.setSuperDjClubPump}
+            onTriggerHotCue={mediaPlayer.triggerHotCue}
+            onClearHotCue={mediaPlayer.clearHotCue}
+            onChangeSuperDjFx={mediaPlayer.setSuperDjFx}
+            onResetSuperDjFx={mediaPlayer.resetSuperDjFx}
+            onRestoreSession={async (sess) => {
+              stopPlayback(false);
+              const res = await mediaPlayer.restoreSession(sess);
+              setIsPlayerFullScreen(res === 'restored');
+            }}
+            onRenameSession={mediaPlayer.renameSession}
+            onDeleteSession={mediaPlayer.deleteSession}
+            onClearAllSessions={mediaPlayer.clearAllSessions}
+            onRematchPendingFiles={(files) => {
+              mediaPlayer.rematchPendingSessionFiles(files);
+              setIsPlayerFullScreen(true);
+            }}
+            onDismissPendingRestore={mediaPlayer.dismissPendingRestore}
+            onOpenYouTube={() => setIsYouTubeOpen(true)}
             onCreateGroupFromPlayer={async (name, password) => {
               await mediaPlayer.createHostGroup(name, password);
             }}
@@ -1112,6 +1253,7 @@ export default function App() {
                         linkError={linkError}
                         demoNotice={demoNotice}
                         focusLinkTrigger={focusLinkTrigger}
+                        savedSessionCount={mediaPlayer.savedSessions.length}
                         onFileSelected={(f) => void handleFileUpload(f)}
                         onImportLink={(url) => void handleImportLink(url)}
                         onClearLinkError={() => setLinkError(null)}
@@ -1126,6 +1268,8 @@ export default function App() {
                           stopPlayback(false);
                           setStudioMode('group-hub');
                         }}
+                        onOpenHistory={() => setShowHomeHistory(true)}
+                        onOpenSettings={() => setShowHomeSettings(true)}
                       />
                     )}
 
@@ -1287,6 +1431,47 @@ export default function App() {
 
       {/* Contact Section at Bottom */}
       <ContactSection />
+
+      {/* Independent Floating / Maximizable YouTube Window */}
+      <YouTubeMiniWindow
+        isOpen={isYouTubeOpen}
+        onClose={() => setIsYouTubeOpen(false)}
+      />
+
+      {/* Home Player Settings Modal */}
+      <PlayerSettingsModal
+        isOpen={showHomeSettings}
+        savedSessionCount={mediaPlayer.savedSessions.length}
+        autoNext={mediaPlayer.autoNext}
+        screenStayAwake={mediaPlayer.screenStayAwake}
+        sound={mediaPlayer.sound}
+        autoDj={mediaPlayer.autoDj}
+        onClose={() => setShowHomeSettings(false)}
+        onOpenHistory={() => setShowHomeHistory(true)}
+        onToggleAutoNext={mediaPlayer.setAutoNext}
+        onToggleScreenStayAwake={mediaPlayer.setScreenStayAwake}
+        onUpdateSound={mediaPlayer.updateSoundSettings}
+        onUpdateAutoDj={mediaPlayer.updateAutoDjSettings}
+        onResetSound={mediaPlayer.resetSoundSettings}
+      />
+
+      {/* Home Saved Sessions History Modal */}
+      <SessionHistoryModal
+        isOpen={showHomeHistory}
+        sessions={mediaPlayer.savedSessions}
+        activeSessionId={mediaPlayer.activeSessionId}
+        onClose={() => setShowHomeHistory(false)}
+        onRestoreSession={async (sess) => {
+          stopPlayback(false);
+          const res = await mediaPlayer.restoreSession(sess);
+          setShowHomeHistory(false);
+          setIsPlayerFullScreen(res === 'restored');
+          setStudioMode('player');
+        }}
+        onRenameSession={mediaPlayer.renameSession}
+        onDeleteSession={mediaPlayer.deleteSession}
+        onClearAllSessions={mediaPlayer.clearAllSessions}
+      />
 
       {/* WAV & MP3 Export Dialog */}
       <ExportModal

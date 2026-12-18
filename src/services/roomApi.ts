@@ -6,6 +6,7 @@ import type {
   RoomState,
   RoomSummary,
   SerializedRoomTrack,
+  WebRtcSignalMessage,
 } from '../types/audio';
 
 export const ROOM_API_BASE = 'https://studio-audio-backend.onrender.com';
@@ -146,7 +147,26 @@ function normalizeTracks(raw: unknown): SerializedRoomTrack[] {
 
 function parseMemberCount(raw: unknown): number {
   if (typeof raw === 'number' && Number.isFinite(raw)) return Math.max(0, raw);
-  if (Array.isArray(raw)) return raw.length;
+  if (Array.isArray(raw)) {
+    const seenIds = new Set<string>();
+    let hasHost = false;
+    for (let i = 0; i < raw.length; i++) {
+      const item = raw[i];
+      if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        const role = typeof obj.role === 'string' ? obj.role.toLowerCase() : '';
+        if (role === 'host') {
+          if (hasHost) continue;
+          hasHost = true;
+        }
+        const key = String(obj.memberId ?? obj.id ?? obj.nickname ?? `idx-${i}`);
+        seenIds.add(key);
+      } else {
+        seenIds.add(String(item ?? `idx-${i}`));
+      }
+    }
+    return seenIds.size;
+  }
   return 1;
 }
 
@@ -195,7 +215,43 @@ export function normalizeRoomState(
         : 0,
     controlMode: normalizeControlMode(raw, fallbackControlMode),
     pendingRequests: normalizeRequests(raw.pendingRequests ?? raw.requests),
+    signals: normalizeSignals(raw.signals),
   };
+}
+
+function normalizeSignals(raw: unknown): WebRtcSignalMessage[] {
+  if (!Array.isArray(raw)) return [];
+  const out: WebRtcSignalMessage[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const type = obj.type;
+    if (
+      type !== 'request-stream' &&
+      type !== 'stop-stream' &&
+      type !== 'offer' &&
+      type !== 'answer' &&
+      type !== 'ice'
+    ) {
+      continue;
+    }
+    const fromId = typeof obj.fromId === 'string' ? obj.fromId : '';
+    const toId = typeof obj.toId === 'string' ? obj.toId : '';
+    if (!fromId || !toId) continue;
+    out.push({
+      id: String(obj.id ?? `${fromId}-${type}-${obj.createdAt ?? out.length}`),
+      fromId,
+      toId,
+      type,
+      sdp: obj.sdp as RTCSessionDescriptionInit | undefined,
+      candidate: obj.candidate as RTCIceCandidateInit | undefined,
+      createdAt:
+        typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt)
+          ? obj.createdAt
+          : Date.now(),
+    });
+  }
+  return out;
 }
 
 function normalizeRoomList(payload: unknown): RoomSummary[] {
@@ -307,6 +363,7 @@ export async function createRoom(params: {
   controlMode?: RoomControlMode;
 }): Promise<RoomState> {
   const mode = params.controlMode ?? 'approval';
+  const hostId = getOrCreateMemberId();
   const data = await requestJson<unknown>('/room/create', {
     method: 'POST',
     body: JSON.stringify({
@@ -315,6 +372,8 @@ export async function createRoom(params: {
       tracks: params.tracks,
       controlMode: mode,
       approvalRequired: mode === 'approval',
+      hostId,
+      role: 'host',
     }),
   });
   return normalizeRoomState(data, mode);
@@ -350,9 +409,10 @@ export async function joinRoom(params: {
 }
 
 export async function getRoomState(code: string, memberId?: string): Promise<RoomState> {
-  const resolvedMemberId = memberId?.trim() || getOrCreateMemberId();
+  const cleanMemberId = memberId?.trim();
+  const memberQuery = cleanMemberId ? `&memberId=${encodeURIComponent(cleanMemberId)}` : '';
   const data = await requestJson<unknown>(
-    `/room/state?code=${encodeURIComponent(code.trim())}&memberId=${encodeURIComponent(resolvedMemberId)}`,
+    `/room/state?code=${encodeURIComponent(code.trim())}${memberQuery}`,
     { method: 'GET' },
     { retries: 2, backoffMs: 400, timeoutMs: ROOM_POLL_TIMEOUT_MS }
   );
@@ -362,12 +422,18 @@ export async function getRoomState(code: string, memberId?: string): Promise<Roo
 export async function leaveRoomRemote(params: {
   code: string;
   memberId?: string;
+  role?: 'host' | 'member';
   useBeacon?: boolean;
 }): Promise<void> {
   const code = params.code.trim();
   if (!code) return;
-  const memberId = params.memberId?.trim() || getOrCreateMemberId();
-  const payload = JSON.stringify({ code, memberId });
+  const payloadObj: Record<string, unknown> = { code };
+  if (params.role === 'host') {
+    payloadObj.role = 'host';
+  } else {
+    payloadObj.memberId = params.memberId?.trim() || getOrCreateMemberId();
+  }
+  const payload = JSON.stringify(payloadObj);
   const url = `${ROOM_API_BASE}/room/leave`;
 
   if (params.useBeacon && typeof navigator.sendBeacon === 'function') {
@@ -503,5 +569,78 @@ export async function approveRoomRequest(params: {
       return normalizeRoomState(fallback);
     }
     throw err;
+  }
+}
+
+export async function sendRoomSignal(params: {
+  code: string;
+  signal: Omit<WebRtcSignalMessage, 'id' | 'createdAt'>;
+}): Promise<{ delivered: boolean; signals?: WebRtcSignalMessage[] }> {
+  const payload = {
+    code: params.code.trim(),
+    fromId: params.signal.fromId,
+    toId: params.signal.toId,
+    type: params.signal.type,
+    sdp: params.signal.sdp,
+    candidate: params.signal.candidate,
+    signal: {
+      ...params.signal,
+      id: `${params.signal.fromId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: Date.now(),
+    },
+  };
+
+  try {
+    const res = await requestJson<Record<string, unknown>>(
+      '/room/signal',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      { retries: 1, backoffMs: 250, timeoutMs: 8000 }
+    );
+    return {
+      delivered: true,
+      signals: normalizeSignals(res?.signals),
+    };
+  } catch (err) {
+    if (err instanceof HttpError && (err.status === 404 || err.status === 405)) {
+      try {
+        const res = await requestJson<Record<string, unknown>>(
+          '/room/command',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              ...payload,
+              action: 'signal',
+            }),
+          },
+          { retries: 0, timeoutMs: 8000 }
+        );
+        return {
+          delivered: Boolean(res),
+          signals: normalizeSignals(res?.signals),
+        };
+      } catch {
+        return { delivered: false };
+      }
+    }
+    return { delivered: false };
+  }
+}
+
+export async function pollRoomSignals(
+  code: string,
+  recipientId: string
+): Promise<WebRtcSignalMessage[]> {
+  try {
+    const res = await requestJson<Record<string, unknown>>(
+      `/room/signal?code=${encodeURIComponent(code.trim())}&toId=${encodeURIComponent(recipientId)}`,
+      { method: 'GET' },
+      { retries: 0, timeoutMs: 6000 }
+    );
+    return normalizeSignals(res?.signals ?? res);
+  } catch {
+    return [];
   }
 }

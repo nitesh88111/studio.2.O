@@ -97,27 +97,107 @@ export type RoomCommandAction =
 export interface PlayerTrack {
   id: string;
   name: string;
+  fileName?: string;
+  relativePath?: string;
   duration: number;
   file?: File;
   handle?: FileSystemFileHandle;
+  storedSessionId?: string;
 }
 
 export type SoundPresetId =
   | 'flat'
   | 'deep-bass'
-  | 'stage-live'
-  | 'vocal-clear'
   | 'club'
+  | 'vocal-clear'
+  | 'stage-live'
+  | 'soft'
   | 'custom';
 
+export interface GraphicEqBands {
+  subBass60: number; // 60 Hz (-12 to +15 dB)
+  bass150: number; // 150 Hz (-12 to +15 dB)
+  vocals1k: number; // 1 kHz (-12 to +12 dB)
+  presence4k: number; // 4 kHz (-12 to +12 dB)
+  treble10k: number; // 10 kHz (-12 to +12 dB)
+}
+
 export interface PlayerSoundSettings {
+  eqEnabled: boolean;
   preset: SoundPresetId;
-  bassDb: number; // 0 to +15 dB (100 Hz lowshelf)
-  midDb: number; // -8 to +10 dB (1000 Hz peaking)
-  trebleDb: number; // -8 to +12 dB (4500 Hz highshelf)
+  bands: GraphicEqBands;
+  bassPunchDb: number; // 0 to +10 dB
   speed: number; // 0.5 to 2.0 (preservesPitch = true)
   volume: number; // 0 to 1
   shuffle: boolean;
+}
+
+export type AutoDjStyle = 'bass-swap' | 'echo-wash' | 'filter-sweep' | 'crossfade';
+export type AutoDjDurationSec = number;
+
+export type SuperDjMode = 'ai-auto' | 'manual';
+export type LiveEditMode = 'normal' | 'slowed-reverb' | 'nightcore' | '8d-spin' | 'stage-hall';
+export type AiVibeLevel = 'chill' | 'smooth' | 'hype' | 'max';
+export type ClubPumpLevel = 'off' | 'soft' | 'club' | 'heavy';
+
+export interface SuperDjState {
+  enabled: boolean;
+  mode: SuperDjMode;
+  crossfader: number; // -1 (Deck A) to 0 (Center) to +1 (Deck B)
+  fxFilterX: number; // -1 (Low-pass) to 0 (Neutral) to +1 (High-pass)
+  fxEchoY: number; // 0 (Dry) to 1 (Wet Echo)
+  liveEdit: LiveEditMode;
+  aiVibe: AiVibeLevel;
+  clubPump: ClubPumpLevel;
+}
+
+export interface AutoDjSettings {
+  enabled: boolean;
+  style: AutoDjStyle;
+  durationSec: number;
+  tempoMatch: boolean;
+}
+
+export interface TrackCueAnalysis {
+  trimStartSec: number;
+  trimEndSec: number;
+  rmsLinear: number;
+  estimatedBpm: number | null;
+  bassRatio?: number;
+  highRatio?: number;
+  analyzedAt: number;
+}
+
+export type ListenLiveStatus = 'idle' | 'connecting' | 'live' | 'error';
+
+export interface WebRtcSignalMessage {
+  id: string;
+  fromId: string;
+  toId: string;
+  type: 'request-stream' | 'stop-stream' | 'offer' | 'answer' | 'ice';
+  sdp?: RTCSessionDescriptionInit;
+  candidate?: RTCIceCandidateInit;
+  createdAt: number;
+}
+
+export interface SavedSessionTrackRef {
+  id: string;
+  name: string;
+  fileName: string;
+  relativePath?: string;
+  duration: number;
+  handle?: FileSystemFileHandle;
+}
+
+export interface SavedPlayerSession {
+  id: string;
+  name: string;
+  updatedAt: number;
+  lastTrackIndex: number;
+  tracks: SavedSessionTrackRef[];
+  directoryHandle?: FileSystemDirectoryHandle;
+  sound: PlayerSoundSettings;
+  autoDj: AutoDjSettings;
 }
 
 export interface SerializedRoomTrack {
@@ -157,5 +237,5 @@ export interface RoomState {
   commandSeq: number;
   controlMode: RoomControlMode;
   pendingRequests: RoomRequest[];
+  signals?: WebRtcSignalMessage[];
 }
-
